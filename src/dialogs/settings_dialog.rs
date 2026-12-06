@@ -5,7 +5,7 @@ use egui::{pos2, vec2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 
 use super::modal;
 use super::widgets;
-use crate::config::{CursorStyleSetting, DefaultShell, HostKeyPolicy, Palette, PasswordPolicy, Settings};
+use crate::config::{CursorStyleSetting, DefaultShell, HighlightRules, HostKeyPolicy, Palette, PasswordPolicy, Settings};
 use crate::fonts;
 use crate::icons::Icon;
 use crate::ui_kit::{self, ComboBox, NumberInput, Slider};
@@ -54,6 +54,44 @@ fn unusable_font_message(font: &str) -> String {
 /// A muted one-line explanation under a setting.
 fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).small().color(theme::TEXT_MUTED()));
+}
+
+/// Sample output in the Colors preview, highlighted by the same code as the terminal.
+const PREVIEW_LINES: [&str; 3] = [
+    "Build failed: 2 warnings, tests passed",
+    r#"192.0.2.10 - "GET /images/logo.png HTTP/1.1" 404 512 "https://example.com/""#,
+    "POST /login 500 from fe80::1c2d:3eff:fe4a:5b6c",
+];
+
+/// One line of sample output in `palette`, highlighted with `rules` like the terminal does.
+fn preview_line(ui: &mut Ui, line: &str, palette: &Palette, rules: Option<HighlightRules>, font: &egui::FontId) {
+    let chars: Vec<char> = line.chars().collect();
+    let spans = rules.map(|r| crate::terminal::highlight::find(&chars, r)).unwrap_or_default();
+    let mut job = egui::text::LayoutJob::default();
+    let mut add = |range: std::ops::Range<usize>, rgb: [u8; 3]| {
+        let text: String = chars[range].iter().collect();
+        job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), theme::rgb(rgb)));
+    };
+    let mut at = 0;
+    for span in spans {
+        add(at..span.start, palette.foreground);
+        add(span.start..span.end, palette.ansi[span.kind.ansi_index(palette.background)]);
+        at = span.end;
+    }
+    add(at..chars.len(), palette.foreground);
+    ui.label(job);
+}
+
+/// Terminal colour schemes to choose from: the colours of every UI theme, then the
+/// classic schemes (MobaXterm, Monokai, ...). A name shared by both appears once.
+fn terminal_schemes() -> Vec<Palette> {
+    let mut schemes = theme::terminal_palettes();
+    for preset in Palette::presets() {
+        if !schemes.iter().any(|p| p.name == preset.name) {
+            schemes.push(preset);
+        }
+    }
+    schemes
 }
 
 impl SettingsDialog {
@@ -314,7 +352,9 @@ impl SettingsDialog {
                 if ui_kit::switch(ui, &mut self.draft.terminal_follows_theme, "Terminal uses the theme's colours").changed() {
                     changed = true;
                 }
-                hint(ui, "When off, pick a terminal colour scheme on the Colors page.");
+                if ui.link(RichText::new("Pick other terminal colours on the Colors page").small()).clicked() {
+                    self.tab = Tab::Colors;
+                }
             });
             ui.end_row();
         });
@@ -436,66 +476,81 @@ impl SettingsDialog {
 
     fn colors(&mut self, ui: &mut Ui) {
         let s = &mut self.draft;
-        let follows = s.terminal_follows_theme;
-        if follows {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("The terminal uses the colours of the theme").color(theme::TEXT_DIM()));
-                if ui.link("Change on the Appearance page").clicked() {
-                    self.tab = Tab::Appearance;
+        ui.horizontal(|ui| {
+            ui.label("Terminal colours");
+            let mut follows = s.terminal_follows_theme;
+            let modes = [(true, "Match the UI theme"), (false, "Own scheme")];
+            if ui_kit::segmented(ui, "terminal-colours", &mut follows, &modes).changed() {
+                s.terminal_follows_theme = follows;
+                if follows && let Some(p) = theme::terminal_palette(&s.ui_theme) {
+                    s.palette = p;
                 }
-            });
-            ui.add_space(4.0);
-        }
-        ui.add_enabled_ui(!follows, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Scheme");
-                ComboBox::from_id_salt("scheme")
-                    .selected_text(s.palette.name.clone())
-                    .width(220.0)
-                    .show_ui(ui, |ui| {
-                        for p in Palette::presets() {
-                            if ui_kit::combo_item(ui, s.palette.name == p.name, &p.name).clicked() {
-                                s.palette = p;
-                            }
+            }
+        });
+        hint(ui, "Picking a scheme or changing a colour below gives the terminal its own colours.");
+        ui.add_space(6.0);
+        // Any edit here detaches the terminal from the UI theme.
+        let before = s.palette.clone();
+        ui.horizontal(|ui| {
+            ui.label("Scheme");
+            ComboBox::from_id_salt("scheme")
+                .selected_text(s.palette.name.clone())
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for p in terminal_schemes() {
+                        if ui_kit::combo_item(ui, s.palette.name == p.name, &p.name).clicked() {
+                            s.palette = p;
                         }
-                    });
-            });
-            ui.add_space(6.0);
-            egui::Grid::new("colors-main").num_columns(8).spacing([10.0, 6.0]).show(ui, |ui| {
-                for (label, color) in [
-                    ("Foreground", &mut s.palette.foreground),
-                    ("Background", &mut s.palette.background),
-                    ("Cursor", &mut s.palette.cursor),
-                    ("Selection", &mut s.palette.selection),
-                ] {
-                    ui.label(label);
-                    ui.color_edit_button_srgb(color);
-                }
-                ui.end_row();
-            });
-            ui.add_space(6.0);
-            let names = ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"];
-            egui::Grid::new("colors-ansi").num_columns(9).spacing([10.0, 6.0]).show(ui, |ui| {
-                ui.label("");
-                for n in names {
-                    ui.label(RichText::new(n).small());
-                }
-                ui.end_row();
-                ui.label("Normal");
-                for color in &mut s.palette.ansi[..8] {
-                    ui.color_edit_button_srgb(color);
-                }
-                ui.end_row();
-                ui.label("Bright");
-                for color in &mut s.palette.ansi[8..16] {
-                    ui.color_edit_button_srgb(color);
-                }
-                ui.end_row();
+                    }
+                });
+        });
+        ui.add_space(6.0);
+        egui::Grid::new("colors-main").num_columns(8).spacing([10.0, 6.0]).show(ui, |ui| {
+            for (label, color) in [
+                ("Foreground", &mut s.palette.foreground),
+                ("Background", &mut s.palette.background),
+                ("Cursor", &mut s.palette.cursor),
+                ("Selection", &mut s.palette.selection),
+            ] {
+                ui.label(label);
+                ui.color_edit_button_srgb(color);
+            }
+            ui.end_row();
+        });
+        ui.add_space(6.0);
+        let names = ["Black", "Red", "Green", "Yellow", "Blue", "Magenta", "Cyan", "White"];
+        egui::Grid::new("colors-ansi").num_columns(9).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("");
+            for n in names {
+                ui.label(RichText::new(n).small());
+            }
+            ui.end_row();
+            ui.label("Normal");
+            for color in &mut s.palette.ansi[..8] {
+                ui.color_edit_button_srgb(color);
+            }
+            ui.end_row();
+            ui.label("Bright");
+            for color in &mut s.palette.ansi[8..16] {
+                ui.color_edit_button_srgb(color);
+            }
+            ui.end_row();
+        });
+        if s.palette != before {
+            s.terminal_follows_theme = false;
+        }
+        ui.add_space(8.0);
+        ui_kit::switch(ui, &mut s.highlight_output, "Highlight output (MobaXterm style)");
+        hint(ui, "Colours what output means: failures red, warnings yellow, success green. Output a program colours itself is left alone.");
+        ui.add_enabled_ui(s.highlight_output, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui_kit::checkbox(ui, &mut s.highlight.keywords, "Keywords (error, warning, ok)");
+                ui_kit::checkbox(ui, &mut s.highlight.http, "HTTP methods and status codes");
+                ui_kit::checkbox(ui, &mut s.highlight.addresses, "IP and MAC addresses");
+                ui_kit::checkbox(ui, &mut s.highlight.links, "Links");
             });
         });
-        ui.add_space(8.0);
-        ui_kit::switch(ui, &mut s.highlight_keywords, "Highlight keywords in output");
-        hint(ui, "Errors red, warnings yellow, success green, info cyan; coloured output is left alone.");
         ui.add_space(8.0);
         // Preview.
         let p = &self.draft.palette;
@@ -518,23 +573,9 @@ impl SettingsDialog {
                         ui.label(RichText::new("██").font(font.clone()).color(theme::rgb(*color)));
                     }
                 });
-                if self.draft.highlight_keywords {
-                    use crate::terminal::highlight::Kind;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let words = [
-                            ("Build ", None),
-                            ("failed", Some(Kind::Error)),
-                            (": 2 ", None),
-                            ("warnings", Some(Kind::Warning)),
-                            (", tests ", None),
-                            ("passed", Some(Kind::Success)),
-                        ];
-                        for (word, kind) in words {
-                            let color = kind.map_or(p.foreground, |k: Kind| p.ansi[k.ansi_index(p.background)]);
-                            ui.label(RichText::new(word).font(font.clone()).color(theme::rgb(color)));
-                        }
-                    });
+                let rules = self.draft.highlight_rules();
+                for line in PREVIEW_LINES {
+                    preview_line(ui, line, p, rules, &font);
                 }
             });
     }
@@ -756,6 +797,38 @@ mod tests {
         // egui forgets the (never shown) popup after one more frame.
         assert!(show(&ctx, &mut d, vec![]).is_none());
         assert!(matches!(show(&ctx, &mut d, vec![key(egui::Key::Escape)]), Some(SettingsOutcome::Cancel)));
+    }
+
+    #[test]
+    fn terminal_schemes_offer_every_theme_and_classic_scheme_once() {
+        let schemes = terminal_schemes();
+        let names: Vec<&str> = schemes.iter().map(|p| p.name.as_str()).collect();
+        for (i, name) in names.iter().enumerate() {
+            assert!(!names[..i].contains(name), "{name} is listed twice");
+        }
+        for info in theme::themes() {
+            let palette = theme::terminal_palette(&info.name).unwrap();
+            assert!(names.contains(&palette.name.as_str()), "colours of theme {} missing", info.name);
+        }
+        for preset in Palette::presets() {
+            assert!(names.contains(&preset.name.as_str()), "scheme {} missing", preset.name);
+        }
+    }
+
+    #[test]
+    fn colours_page_keeps_the_chosen_mode_while_nothing_is_edited() {
+        let ctx = egui::Context::default();
+        let monokai = Palette::presets().into_iter().find(|p| p.name == "Monokai").unwrap();
+        let own = Settings { terminal_follows_theme: false, palette: monokai.clone(), ..Settings::default() };
+        for settings in [Settings::default(), own] {
+            let mut d = SettingsDialog::new(&settings);
+            d.tab = Tab::Colors;
+            for _ in 0..3 {
+                assert!(show(&ctx, &mut d, vec![]).is_none());
+            }
+            assert_eq!(d.draft.terminal_follows_theme, settings.terminal_follows_theme);
+            assert_eq!(d.draft.palette, settings.palette);
+        }
     }
 
     #[test]

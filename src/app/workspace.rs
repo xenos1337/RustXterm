@@ -191,6 +191,7 @@ impl RustXtermApp {
         match out.action {
             Some(MenuAction::SaveOutput) => pending.push(Action::SaveOutput(tab_id)),
             Some(MenuAction::ToggleLogging) => pending.push(Action::ToggleLogging(tab_id)),
+            Some(MenuAction::ToggleHighlight) => pending.push(Action::ToggleHighlight),
             None => {}
         }
         if out.interacted && *active != idx {

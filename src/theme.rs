@@ -800,6 +800,12 @@ pub fn terminal_palette(name: &str) -> Option<Palette> {
     find(name).map(|t| t.terminal)
 }
 
+/// The terminal colours of every built-in theme, in picker order, so a terminal
+/// can wear one theme's colours while the UI uses another.
+pub fn terminal_palettes() -> Vec<Palette> {
+    builtins().into_iter().map(|t| t.terminal).collect()
+}
+
 /// Restyle egui for the current theme (call after [`set_theme`]).
 pub fn apply(ctx: &egui::Context) {
     let c = current();

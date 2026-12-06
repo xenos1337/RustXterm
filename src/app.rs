@@ -181,6 +181,8 @@ enum Action {
     Paste { tab: u64, text: String },
     Broadcast { from: u64, bytes: Vec<u8> },
     QuickConnect(String),
+    /// Turn output highlighting on or off in every terminal (and save it).
+    ToggleHighlight,
 }
 
 pub struct RustXtermApp {
@@ -810,6 +812,16 @@ impl RustXtermApp {
                             t.terminal.send_input(bytes.clone());
                         }
                     }
+                }
+                Action::ToggleHighlight => {
+                    self.settings.highlight_output = !self.settings.highlight_output;
+                    for t in self.tabs.iter().filter_map(Tab::term) {
+                        t.terminal.apply_colors(&self.settings);
+                    }
+                    self.mark_settings_dirty();
+                    ctx.request_repaint();
+                    let state = if self.settings.highlight_output { "on" } else { "off" };
+                    self.toast(format!("Output highlighting {state}"));
                 }
                 Action::QuickConnect(text) => {
                     let text = text.trim().to_owned();

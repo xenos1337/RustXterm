@@ -24,11 +24,15 @@ pub fn trim_trailing_whitespace(text: &str) -> String {
     out
 }
 
+/// Whether `c` can be part of a plain-text URL (`\0` marks the spacer cell of a wide character).
+pub fn is_url_char(c: char) -> bool {
+    !c.is_whitespace() && c != '\0' && !"<>\"'`{}|\\^".contains(c)
+}
+
 /// Columns (inclusive) of a plain-text `http://`, `https://` or `ftp://` URL
 /// in the run of URL characters around `col` of a line (one char per column),
 /// without trailing punctuation. The URL may start after `col` (`x=https://…`).
 pub fn url_span(text: &[char], col: usize) -> Option<(usize, usize)> {
-    let is_url_char = |c: char| !c.is_whitespace() && c != '\0' && !"<>\"'`{}|\\^".contains(c);
     if !text.get(col).is_some_and(|c| is_url_char(*c)) {
         return None;
     }
