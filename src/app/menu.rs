@@ -59,7 +59,8 @@ pub(super) fn menu_item(ui: &mut Ui, icon: Option<Icon>, text: &str, shortcut: &
     resp
 }
 
-fn submenu(ui: &mut Ui, icon: Option<Icon>, text: &str, add_contents: impl FnOnce(&mut Ui)) {
+/// A compact submenu entry that opens `add_contents` beside it.
+pub(super) fn submenu(ui: &mut Ui, icon: Option<Icon>, text: &str, add_contents: impl FnOnce(&mut Ui)) {
     ui.menu_button((icon_atom(icon), text.to_owned()), |ui| {
         compact_menu(ui);
         add_contents(ui);
