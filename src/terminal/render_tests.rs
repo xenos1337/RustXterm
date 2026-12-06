@@ -342,7 +342,32 @@ fn new_colours_show_on_the_next_frame() {
     let (_, full) = h.frame_full(&settings, vec![]);
     let bg = egui::Color32::from_rgb(1, 2, 3);
     assert!(full.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == bg)));
-    assert!(h.term.apply_colors(&Settings { highlight_keywords: false, ..changed }));
+    assert!(h.term.apply_colors(&Settings { highlight_output: false, ..changed }));
+}
+
+#[test]
+fn a_web_log_line_is_highlighted_across_its_wrap() {
+    let settings = Settings::default();
+    let mut h = Harness::new(&settings);
+    let cols = alacritty_terminal::grid::Dimensions::columns(&h.term.core.lock().term);
+    // Made-up data: a documentation address (RFC 5737) and example.com (RFC 2606).
+    let url = "https://example.com/blog/2026/10/how-terminals-wrap-long-lines.html";
+    let request = r#"203.0.113.42 - - "GET /images/logo.png HTTP/1.1" 404 512"#;
+    // Pad so that the link starts 10 columns before the end of the row and wraps.
+    let pad = " ".repeat(cols.saturating_sub(10 + request.len() + 2).max(1));
+    h.feed(&format!(r#"{request}{pad} "{url}" "Mozilla/5.0""#));
+    let colors = text_colors(&h.frame_full(&settings, vec![]).1);
+    let color_of = |text: &str| colors.iter().find(|(t, _)| t == text).map(|(_, c)| *c);
+    let ansi = |i: usize| egui::Color32::from_rgb(settings.palette.ansi[i][0], settings.palette.ansi[i][1], settings.palette.ansi[i][2]);
+    assert_eq!(color_of("203.0.113.42"), Some(ansi(13)), "{colors:?}");
+    assert_eq!(color_of("GET"), Some(ansi(14)), "{colors:?}");
+    assert_eq!(color_of("404"), Some(ansi(11)), "{colors:?}");
+    // Both rows of the wrapped link, including the part that has no "https://" of its own.
+    let wrap = request.len() + pad.len() + 2;
+    assert!(wrap < cols && cols - wrap < url.len(), "the link should wrap: {cols} columns");
+    let (first_row, second_row) = url.split_at(cols - wrap);
+    assert_eq!(color_of(first_row), Some(ansi(12)), "{colors:?}");
+    assert_eq!(color_of(second_row), Some(ansi(12)), "{colors:?}");
 }
 
 #[test]
@@ -359,7 +384,7 @@ fn keywords_are_coloured_unless_the_program_coloured_them() {
     assert_eq!(color_of("magenta error"), Some(ansi(5)), "{colors:?}");
 
     // Turned off, the whole line is one run in the default colour.
-    let off = Settings { highlight_keywords: false, ..settings };
+    let off = Settings { highlight_output: false, ..settings };
     h.term.apply_colors(&off);
     let colors = text_colors(&h.frame_full(&off, vec![]).1);
     assert!(colors.iter().any(|(t, _)| t == "build failed, tests ok"), "{colors:?}");

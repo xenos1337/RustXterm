@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::{CursorStyleSetting, Palette, Settings};
+use crate::config::{CursorStyleSetting, HighlightRules, Palette, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermSize {
@@ -81,15 +81,15 @@ pub struct TermEvents {
 struct SharedOptions {
     bell_sound: AtomicBool,
     trim_copy: AtomicBool,
-    /// Keyword highlighting (set with the palette, see [`Terminal::apply_colors`]).
-    highlight: AtomicBool,
+    /// Output highlighting, `None` when off (set with the palette, see [`Terminal::apply_colors`]).
+    highlight: Mutex<Option<HighlightRules>>,
 }
 
 impl SharedOptions {
     fn apply(&self, settings: &Settings) {
         self.bell_sound.store(settings.bell_sound, Ordering::Relaxed);
         self.trim_copy.store(settings.trim_trailing_whitespace, Ordering::Relaxed);
-        self.highlight.store(settings.highlight_keywords, Ordering::Relaxed);
+        *self.highlight.lock() = settings.highlight_rules();
     }
 }
 
@@ -452,11 +452,11 @@ impl Terminal {
         true
     }
 
-    /// Switch to the palette and keyword highlighting of `settings`; returns whether
+    /// Switch to the palette and output highlighting of `settings`; returns whether
     /// anything changed (shown from the next frame).
     pub fn apply_colors(&self, settings: &Settings) -> bool {
-        let mut changed = self.options.highlight.swap(settings.highlight_keywords, Ordering::Relaxed)
-            != settings.highlight_keywords;
+        let rules = settings.highlight_rules();
+        let mut changed = std::mem::replace(&mut *self.options.highlight.lock(), rules) != rules;
         let mut palette = self.palette.lock();
         if *palette != settings.palette {
             *palette = settings.palette.clone();

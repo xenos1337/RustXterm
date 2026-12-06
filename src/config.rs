@@ -332,6 +332,27 @@ impl DefaultShell {
     }
 }
 
+/// The groups of output highlighting, each of which can be turned off on its own
+/// (all of them follow the master switch `Settings::highlight_output`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HighlightRules {
+    /// Words such as "error", "failed", "warning", "ok" and "success".
+    pub keywords: bool,
+    /// HTTP methods and status codes in web server logs and `curl -v` output.
+    pub http: bool,
+    /// IPv4, IPv6 and MAC addresses.
+    pub addresses: bool,
+    /// Web links (`http://`, `https://`, `ftp://`).
+    pub links: bool,
+}
+
+impl Default for HighlightRules {
+    fn default() -> Self {
+        HighlightRules { keywords: true, http: true, addresses: true, links: true }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -352,8 +373,12 @@ pub struct Settings {
     /// Icon pack: a built-in pack id or a folder in `icon-packs/`.
     pub icon_pack: String,
     pub bold_as_bright: bool,
-    /// Colour keywords such as "error" or "ok" in output that has no colours of its own.
-    pub highlight_keywords: bool,
+    /// Colour meaningful text (keywords, HTTP status codes, addresses, links) in output
+    /// that has no colours of its own, like MobaXterm. Turns off every group in `highlight`.
+    #[serde(alias = "highlight_keywords")]
+    pub highlight_output: bool,
+    /// Which groups of output highlighting are on.
+    pub highlight: HighlightRules,
     pub cursor_style: CursorStyleSetting,
     pub cursor_blink: bool,
     pub scrollback_lines: usize,
@@ -469,7 +494,8 @@ impl Default for Settings {
             terminal_follows_theme: true,
             icon_pack: DEFAULT_ICON_PACK.into(),
             bold_as_bright: true,
-            highlight_keywords: true,
+            highlight_output: true,
+            highlight: HighlightRules::default(),
             cursor_style: CursorStyleSetting::Block,
             cursor_blink: false,
             scrollback_lines: 10_000,
@@ -586,6 +612,11 @@ impl Settings {
             self.terminal_follows_theme = self.palette == Palette::default();
         }
         self.version = SETTINGS_VERSION;
+    }
+
+    /// The output highlighting to apply, or `None` when it is turned off.
+    pub fn highlight_rules(&self) -> Option<HighlightRules> {
+        self.highlight_output.then_some(self.highlight)
     }
 
     pub fn sanitize(&mut self) {
@@ -732,6 +763,15 @@ mod tests {
         let s: Settings = toml::from_str("font_size = 20.0\n").unwrap();
         assert_eq!(s.font_size, 20.0);
         assert_eq!(s.scrollback_lines, Settings::default().scrollback_lines);
+    }
+
+    #[test]
+    fn highlighting_keeps_the_old_switch_and_defaults_new_groups_on() {
+        let s: Settings = toml::from_str("highlight_keywords = false\n").unwrap();
+        assert!(!s.highlight_output, "settings saved before the rename keep their choice");
+        assert_eq!(s.highlight_rules(), None);
+        let s: Settings = toml::from_str("[highlight]\naddresses = false\n").unwrap();
+        assert_eq!(s.highlight_rules(), Some(HighlightRules { addresses: false, ..HighlightRules::default() }));
     }
 
     #[test]

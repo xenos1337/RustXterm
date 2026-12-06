@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -22,7 +22,7 @@ use super::input::{self, KeyContext, MouseAction, MouseButton};
 use super::smooth::{self, CursorGlide, ScrollWake, SmoothScroll};
 use super::{boxdraw, highlight, select, Listener, Terminal};
 use crate::clipboard::Clipboard;
-use crate::config::{Palette, ScrollbarMode, Settings};
+use crate::config::{HighlightRules, Palette, ScrollbarMode, Settings};
 use crate::fonts::term_font;
 use crate::{motion, theme};
 
@@ -150,6 +150,8 @@ pub enum EndedKey {
 pub enum MenuAction {
     SaveOutput,
     ToggleLogging,
+    /// Turn output highlighting (`Settings::highlight_output`) on or off everywhere.
+    ToggleHighlight,
 }
 
 #[derive(Default)]
@@ -272,6 +274,55 @@ fn in_grid(term: &Term<Listener>, point: Point) -> bool {
         && point.line >= grid.topmost_line()
         && point.line <= grid.bottommost_line()
         && point.column.0 < grid.columns()
+}
+
+/// Most screen rows read as one line for output highlighting. Soft-wrapped output is
+/// highlighted as the line it was printed as, so a link or log line split by the wrap
+/// still matches, while a huge unbroken line (minified files) stays cheap to scan.
+const HIGHLIGHT_MAX_ROWS: i32 = 16;
+
+/// Run output highlighting over grid lines `first..=last` (clamped to the grid) and hand
+/// each span to `emit` with the grid line it is on. Rows soft-wrapped into one another
+/// are highlighted together and their spans split per row.
+fn highlight_rows(grid: &Grid<Cell>, rules: HighlightRules, first: i32, last: i32, mut emit: impl FnMut(i32, highlight::Span)) {
+    let cols = grid.columns();
+    if cols == 0 {
+        return;
+    }
+    let (top, bottom) = (grid.topmost_line().0, grid.bottommost_line().0);
+    let (first, last) = (first.max(top), last.min(bottom));
+    let wraps = |line: i32| grid[Line(line)][Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+    // Start where the line the first drawn row belongs to starts.
+    let mut line = first;
+    while line > top && first - line < HIGHLIGHT_MAX_ROWS - 1 && wraps(line - 1) {
+        line -= 1;
+    }
+    let mut text = Vec::new();
+    while line <= last {
+        let start = line;
+        let mut end = line;
+        while end < bottom && end - start < HIGHLIGHT_MAX_ROWS - 1 && wraps(end) {
+            end += 1;
+        }
+        text.clear();
+        for l in start..=end {
+            let row = &grid[Line(l)];
+            text.extend((0..cols).map(|c| {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { '\0' } else { cell.c }
+            }));
+        }
+        for span in highlight::find(&text, rules) {
+            for l in start.max(first)..=end.min(last) {
+                let row_start = (l - start) as usize * cols;
+                let (s, e) = (span.start.max(row_start), span.end.min(row_start + cols));
+                if s < e {
+                    emit(l, highlight::Span { start: s - row_start, end: e - row_start, kind: span.kind });
+                }
+            }
+        }
+        line = end + 1;
+    }
 }
 
 fn url_at(term: &Term<Listener>, point: Point) -> Option<String> {
@@ -918,7 +969,7 @@ pub fn show(
 
     // ------------------------------------------------------- collect content
     let palette = term.palette.lock().clone();
-    let keywords_on = term.options.highlight.load(std::sync::atomic::Ordering::Relaxed);
+    let highlight_rules = *term.options.highlight.lock();
     let default_bg = c32(palette.background);
     let selection_bg = c32(palette.selection);
     let scroll_px = state.scroll_px;
@@ -1007,27 +1058,17 @@ pub fn show(
         let offset = content.display_offset as i32;
         // Mid smooth-scroll the line above the view peeks in at the top.
         let extra_line = (scroll_px > 0.0 && offset_now < history).then(|| Line(-offset - 1));
-        // Highlighted keywords of each drawn row, from row -1 (the line peeking in).
-        let mut keywords: Vec<Vec<highlight::Span>> = Vec::new();
-        if keywords_on {
-            let grid = t.grid();
-            let mut text = Vec::with_capacity(grid.columns());
-            for row in -1..rows as i32 {
-                let line = Line(row - offset);
-                if line < grid.topmost_line() || line > grid.bottommost_line() {
-                    keywords.push(Vec::new());
-                    continue;
+        // Highlighted stretches of each drawn row, from row -1 (the line peeking in).
+        let mut highlights: Vec<Vec<highlight::Span>> = vec![Vec::new(); rows + 1];
+        if let Some(rules) = highlight_rules {
+            highlight_rows(t.grid(), rules, -1 - offset, rows as i32 - 1 - offset, |row, span| {
+                if let Some(spans) = usize::try_from(row + offset + 1).ok().and_then(|i| highlights.get_mut(i)) {
+                    spans.push(span);
                 }
-                text.clear();
-                text.extend((0..grid.columns()).map(|c| {
-                    let cell = &grid[line][Column(c)];
-                    if cell.flags.contains(Flags::WIDE_CHAR_SPACER) { '\0' } else { cell.c }
-                }));
-                keywords.push(highlight::find(&text));
-            }
+            });
         }
-        let keyword_at = |row: i32, col: usize| {
-            let spans = keywords.get(usize::try_from(row + 1).ok()?)?;
+        let highlight_at = |row: i32, col: usize| {
+            let spans = highlights.get(usize::try_from(row + 1).ok()?)?;
             spans.iter().find(|s| s.start <= col && col < s.end).map(|s| s.kind)
         };
 
@@ -1041,11 +1082,11 @@ pub fn show(
             let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
 
             let (mut fg, cell_bg) = cell_colors(cell, colors, &palette, settings.bold_as_bright);
-            // Keywords are coloured only where the program used the default colours.
+            // Highlights apply only where the program used the default colours.
             let plain = cell.fg == AColor::Named(NamedColor::Foreground)
                 && cell.bg == AColor::Named(NamedColor::Background)
                 && !flags.intersects(Flags::INVERSE | Flags::HIDDEN | Flags::DIM);
-            if plain && let Some(kind) = keyword_at(row, col) {
+            if plain && let Some(kind) = highlight_at(row, col) {
                 fg = index_color(kind.ansi_index(palette.background), colors, &palette);
             }
             let mut bg = cell_bg;
@@ -1450,6 +1491,12 @@ pub fn show(
                     let log_label = if term.is_logging() { "⏹  Stop logging" } else { "📝  Log output to file…" };
                     if ui.button(log_label).clicked() {
                         out.action = Some(MenuAction::ToggleLogging);
+                        close = true;
+                    }
+                    let highlight_label =
+                        if params.settings.highlight_output { "🎨  Stop highlighting output" } else { "🎨  Highlight output" };
+                    if ui.button(highlight_label).clicked() {
+                        out.action = Some(MenuAction::ToggleHighlight);
                         close = true;
                     }
                     close
