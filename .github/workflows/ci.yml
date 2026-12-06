@@ -82,21 +82,29 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
           & $iscc /Q "/DAppVersion=$env:VERSION" packaging/windows/rustxterm.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Linux builds link against glibc 2.31 (through zig), so they also run on older
+      # distributions (Ubuntu 20.04+, Debian 11+), not only on the runner's own.
+      - uses: mlugg/setup-zig@v2
+        if: runner.os == 'Linux'
+        with:
+          version: 0.17.1
       - uses: taiki-e/install-action@v2
         if: runner.os == 'Linux'
         with:
-          tool: cargo-deb
+          tool: cargo-deb,cargo-zigbuild
       - name: Package (Linux)
         if: runner.os == 'Linux'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         # tar keeps the executable bit; the desktop entry and icon come along.
         run: |
-          cargo build --release
+          cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.31
+          bin=target/x86_64-unknown-linux-gnu/release
+          objdump -T "$bin/rustxterm" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1
           mkdir -p dist
-          tar -czf "dist/RustXterm-$VERSION-linux-x64.tar.gz" -C target/release rustxterm \
+          tar -czf "dist/RustXterm-$VERSION-linux-x64.tar.gz" -C "$bin" rustxterm \
             -C "$PWD/packaging/linux" rustxterm.desktop -C "$PWD/assets" rustxterm.png -C "$PWD" LICENSE
-          cargo deb --no-build --output "dist/RustXterm-$VERSION-linux-amd64.deb"
+          cargo deb --no-build --target x86_64-unknown-linux-gnu --output "dist/RustXterm-$VERSION-linux-amd64.deb"
       - name: Package (macOS)
         if: runner.os == 'macOS'
         env:
