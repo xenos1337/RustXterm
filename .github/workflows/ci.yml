@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        # The keyboard-layout probe adds input languages to Windows; it is for local runs only.
+        run: cargo test -- --skip keylayout::tests::real_layouts_report_altgr_text
+      - name: Clippy
+        run: cargo clippy --all-targets
+
+  e2e:
+    name: End-to-end (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            tools/test-sshd
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test servers
+        run: sh tools/setup-e2e.sh
+      - name: End-to-end tests
+        run: cargo test e2e -- --ignored
+
+  package:
+    name: Package (${{ matrix.os }})
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: rustxterm-windows-x64
+          - os: ubuntu-latest
+            artifact: rustxterm-linux-x64
+          - os: macos-latest
+            artifact: rustxterm-macos-universal
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --release
+          Compress-Archive -Path target/release/rustxterm.exe -DestinationPath ${{ matrix.artifact }}.zip
+      - name: Build (Linux)
+        if: runner.os == 'Linux'
+        # tar keeps the executable bit, and the desktop entry comes along for install.sh users.
+        run: |
+          cargo build --release
+          tar -czf ${{ matrix.artifact }}.tar.gz -C target/release rustxterm \
+            -C "$PWD/packaging/linux" rustxterm.desktop -C "$PWD/assets" rustxterm.png
+      - name: Build RustXterm.app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          sh packaging/macos/bundle.sh --universal
+          ditto -c -k --keepParent target/release/RustXterm.app ${{ matrix.artifact }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.*

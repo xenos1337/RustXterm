@@ -1,0 +1,50 @@
+# Rust build output
+/target
+/target-*
+tools/*/target
+**/*.rs.bk
+*.pdb
+
+# End-to-end test environment (tools/setup-e2e.ps1)
+tools/.venv/
+__pycache__/
+*.py[cod]
+
+# Local app data / isolated test homes (RUSTXTERM_HOME)
+/rustxterm-home*/
+/.rustxterm/
+
+# Scratch output: logs, temp files, screenshots and previews made while developing
+*.log
+*.tmp
+*.bak
+*.orig
+*.rej
+/scratch/
+/screenshots/
+icons_preview*.png
+
+# Profiling / coverage
+*.profraw
+*.profdata
+flamegraph*.svg
+perf.data*
+/coverage/
+lcov.info
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.fleet/
+.zed/
+
+# OS junk
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+._*

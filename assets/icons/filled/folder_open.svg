@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+  <defs><mask id="k" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="#fff" stroke="none"/><g fill="none" stroke="#000" stroke-width="1.5"><path d="M9.3 9.75 H19.95 A1.5 1.5 0 0 1 21.4 11.6 L19.85 18.75 A2 2 0 0 1 17.9 20.25 H4.25 A2 2 0 0 1 2.4 19 L7.55 11.1 A2 2 0 0 1 9.3 9.75 Z" fill="#000" stroke-width="4.75"/></g></mask></defs>
+  <g mask="url(#k)">
+    <path d="M2.25 18.5 V5.75 A2 2 0 0 1 4.25 3.75 H9.4 L11.4 6.75 H16.75 A2 2 0 0 1 18.75 8.75 V9.75 H9.3 Z" fill="currentColor"/>
+  </g>
+  <path d="M9.3 9.75 H19.95 A1.5 1.5 0 0 1 21.4 11.6 L19.85 18.75 A2 2 0 0 1 17.9 20.25 H4.25 A2 2 0 0 1 2.4 19 L7.55 11.1 A2 2 0 0 1 9.3 9.75 Z" fill="currentColor"/>
+</svg>

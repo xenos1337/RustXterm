@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RustXterm
+GenericName=Terminal
+Comment=Terminal, SSH, SFTP, Telnet, serial, RDP and VNC in one window
+Exec=@EXEC@
+Icon=rustxterm
+Terminal=false
+Categories=System;TerminalEmulator;Network;RemoteAccess;
+Keywords=ssh;sftp;telnet;serial;terminal;shell;rdp;vnc;
+StartupWMClass=rustxterm

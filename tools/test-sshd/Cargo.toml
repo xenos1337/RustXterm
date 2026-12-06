@@ -1,0 +1,36 @@
+[package]
+name = "test-sshd"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Standalone end-to-end test SSH/SFTP server for RustXterm"
+
+# Standalone workspace root: keeps this tool out of the parent RustXterm package.
+[workspace]
+
+[[bin]]
+name = "test-sshd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+rand = "0.10"
+russh = { version = "0.66", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "kex-mlkem-nistp",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+    "cipher-3des",
+    "key-dsa",
+] }
+russh-sftp = "4.0"
+tokio = { version = "1", features = ["full"] }
