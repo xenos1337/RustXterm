@@ -152,6 +152,10 @@ impl SettingsDialog {
             ui_kit::switch(ui, &mut s.restore_sessions_on_start, "Reopen the saved sessions that were open at exit");
             ui.end_row();
 
+            ui.label("Updates");
+            ui_kit::switch(ui, &mut s.check_for_updates, "Check GitHub for a new version once a day");
+            ui.end_row();
+
             ui.label("Session logs");
             ui.vertical(|ui| {
                 ui_kit::switch(ui, &mut s.log_sessions, "Log terminal output of every session to files");

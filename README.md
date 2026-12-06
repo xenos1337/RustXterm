@@ -67,6 +67,10 @@ shortcuts** lists them all, and **Settings ▸ Keyboard** changes any of them.
 **When a session ends** the tab stays open: press Enter to close it, R to reconnect, or S
 to save the output.
 
+**Updates:** once a day RustXterm asks GitHub whether a newer release exists, and if so
+the Home tab links to it. Nothing is downloaded or installed automatically. **Help ▸ Check
+for updates** checks right away, and **Settings ▸ General** turns the daily check off.
+
 ## Your data
 
 Settings, sessions and known hosts are kept in:

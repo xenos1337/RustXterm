@@ -419,6 +419,8 @@ pub struct Settings {
     pub show_sidebar: bool,
     pub sidebar_width: f32,
     pub restore_sessions_on_start: bool,
+    /// Look for a newer release on GitHub at startup (at most once a day).
+    pub check_for_updates: bool,
 
     // SSH
     pub ssh_keepalive_secs: u64,
@@ -439,6 +441,12 @@ pub struct Settings {
     pub recent_sessions: Vec<String>,
     pub last_open_sessions: Vec<String>,
     pub mobaxterm_imported: bool,
+    /// Unix time of the last update check.
+    pub update_checked_at: u64,
+    /// The newest release found (`X.Y.Z`), shown until the user updates or skips it.
+    pub update_available: String,
+    /// A release the user chose to skip.
+    pub update_skipped: String,
 }
 
 /// Current settings format version (see [Settings::migrate]).
@@ -502,6 +510,7 @@ impl Default for Settings {
             show_sidebar: true,
             sidebar_width: 260.0,
             restore_sessions_on_start: false,
+            check_for_updates: true,
             ssh_keepalive_secs: 60,
             ssh_connect_timeout_secs: 15,
             ssh_remote_monitoring: true,
@@ -517,6 +526,9 @@ impl Default for Settings {
             recent_sessions: Vec::new(),
             last_open_sessions: Vec::new(),
             mobaxterm_imported: false,
+            update_checked_at: 0,
+            update_available: String::new(),
+            update_skipped: String::new(),
         }
     }
 }

@@ -26,6 +26,7 @@ mod session;
 mod terminal;
 mod theme;
 mod ui_kit;
+mod update;
 mod util;
 
 fn main() -> eframe::Result<()> {

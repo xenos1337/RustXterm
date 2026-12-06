@@ -267,6 +267,10 @@ impl RustXtermApp {
             self.modal = Some(Modal::Shortcuts);
             ui.close();
         }
+        if menu_item(ui, None, "Check for updates", "", true).clicked() {
+            self.start_update_check(ui.ctx(), true);
+            ui.close();
+        }
         if menu_item(ui, Some(Icon::Help), "About RustXterm", "", true).clicked() {
             self.modal = Some(Modal::About);
             ui.close();

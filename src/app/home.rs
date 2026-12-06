@@ -61,7 +61,9 @@ impl RustXtermApp {
     pub(super) fn home_ui(&mut self, ui: &mut Ui) {
         let recent = self.recent_sessions(RECENT_MAX);
         let rows = recent.len().div_ceil(3).max(1) as f32;
-        let banner_h = if self.moba_ini.is_some() { 40.0 + 20.0 } else { 0.0 };
+        let update = self.offered_update();
+        let banners = usize::from(self.moba_ini.is_some()) + usize::from(update.is_some());
+        let banner_h = banners as f32 * (40.0 + 20.0);
         let block_h = MARK + 14.0 + 30.0 + 2.0 + 16.0 + 22.0 + theme::BUTTON_H + 16.0 + SEARCH_H + 28.0 + 12.0 + 8.0
             + rows * CARD_H
             + (rows - 1.0) * CARD_GAP
@@ -141,6 +143,11 @@ impl RustXtermApp {
                 self.home_cards(ui, &recent, Rect::from_min_size(pos2(left, y), vec2(w, rows * CARD_H)));
                 y += rows * CARD_H + (rows - 1.0) * CARD_GAP;
 
+                if let Some(version) = update {
+                    y += 20.0;
+                    self.home_update_banner(ui, Rect::from_min_size(pos2(left, y), vec2(w, 40.0)), &version);
+                    y += 40.0;
+                }
                 if let Some(path) = self.moba_ini.clone() {
                     y += 20.0;
                     self.home_import_banner(ui, Rect::from_min_size(pos2(left, y), vec2(w, 40.0)), &path);
@@ -264,41 +271,70 @@ impl RustXtermApp {
         }
     }
 
-    /// Quiet offer to import the MobaXterm configuration that was found.
-    fn home_import_banner(&mut self, ui: &mut Ui, rect: Rect, path: &std::path::Path) {
+    /// A quiet notice with a title, a detail line and two buttons. Returns
+    /// `Some(true)` when `primary` is clicked, `Some(false)` for `secondary`.
+    fn home_banner(ui: &mut Ui, rect: Rect, key: &str, text: (&str, &str), primary: &str, secondary: &str) -> Option<bool> {
         let painter = ui.painter().clone();
         painter.rect_filled(rect, theme::RADIUS_CARD, theme::BG_SURFACE());
         painter.circle_filled(pos2(rect.left() + 16.0, rect.center().y), 3.0, theme::ACCENT());
         let h = theme::BUTTON_H;
-        let dismiss_w = button_width(ui, "Dismiss") - 21.0;
-        let import_w = button_width(ui, "Import sessions") - 21.0;
-        let dismiss = Rect::from_min_size(pos2(rect.right() - 7.0 - dismiss_w, rect.center().y - h / 2.0), vec2(dismiss_w, h));
-        let import = Rect::from_min_size(pos2(dismiss.left() - 6.0 - import_w, dismiss.top()), vec2(import_w, h));
-        let text_w = import.left() - 12.0 - (rect.left() + 28.0);
-        let title = truncated(&painter, "MobaXterm configuration found", theme::FONT_BODY, theme::TEXT(), text_w);
-        let detail = truncated(&painter, &path.display().to_string(), theme::FONT_SMALL, theme::TEXT_MUTED(), text_w);
+        let second_w = button_width(ui, secondary) - 21.0;
+        let first_w = button_width(ui, primary) - 21.0;
+        let second = Rect::from_min_size(pos2(rect.right() - 7.0 - second_w, rect.center().y - h / 2.0), vec2(second_w, h));
+        let first = Rect::from_min_size(pos2(second.left() - 6.0 - first_w, second.top()), vec2(first_w, h));
+        let text_w = first.left() - 12.0 - (rect.left() + 28.0);
+        let title = truncated(&painter, text.0, theme::FONT_BODY, theme::TEXT(), text_w);
+        let detail = truncated(&painter, text.1, theme::FONT_SMALL, theme::TEXT_MUTED(), text_w);
         painter.galley(pos2(rect.left() + 28.0, rect.center().y - title.size().y + 1.0), title, theme::TEXT());
         painter.galley(pos2(rect.left() + 28.0, rect.center().y + 1.0), detail, theme::TEXT_MUTED());
-        for (r, label, primary) in [(import, "Import sessions", true), (dismiss, "Dismiss", false)] {
-            let button_id = Id::unique(("home-import", label));
+        let mut clicked = None;
+        for (r, label, is_primary) in [(first, primary, true), (second, secondary, false)] {
+            let button_id = Id::unique(("home-banner", key, label));
             let resp = ui.interact(r, button_id, Sense::click());
             let (hover, _) = hover_active(ui, button_id, resp.hovered(), false);
-            let idle = if primary { theme::BG_ELEVATED() } else { Color32::TRANSPARENT };
+            let idle = if is_primary { theme::BG_ELEVATED() } else { Color32::TRANSPARENT };
             let fill = motion::mix(idle, theme::BG_HOVER(), hover);
             if fill.a() > 0 {
                 painter.rect_filled(r, theme::RADIUS_CONTROL, fill);
             }
-            let color = if primary { theme::TEXT() } else { theme::TEXT_DIM() };
+            let color = if is_primary { theme::TEXT() } else { theme::TEXT_DIM() };
             painter.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(theme::FONT_BODY), color);
             if resp.clicked() {
-                if primary {
-                    self.pending.push(Action::ImportMoba(Some(path.to_path_buf())));
-                } else {
-                    self.moba_ini = None;
-                    self.settings.mobaxterm_imported = true;
-                    self.mark_settings_dirty();
+                clicked = Some(is_primary);
+            }
+        }
+        clicked
+    }
+
+    /// Quiet offer to import the MobaXterm configuration that was found.
+    fn home_import_banner(&mut self, ui: &mut Ui, rect: Rect, path: &std::path::Path) {
+        let text = ("MobaXterm configuration found", &*path.display().to_string());
+        match Self::home_banner(ui, rect, "import", text, "Import sessions", "Dismiss") {
+            Some(true) => self.pending.push(Action::ImportMoba(Some(path.to_path_buf()))),
+            Some(false) => {
+                self.moba_ini = None;
+                self.settings.mobaxterm_imported = true;
+                self.mark_settings_dirty();
+            }
+            None => {}
+        }
+    }
+
+    /// A newer release is out: link to its page, or skip that version.
+    fn home_update_banner(&mut self, ui: &mut Ui, rect: Rect, version: &str) {
+        let title = format!("RustXterm {version} is available");
+        let detail = format!("You have {}. Download it from the release page.", env!("CARGO_PKG_VERSION"));
+        match Self::home_banner(ui, rect, "update", (&title, &detail), "Download", "Skip this version") {
+            Some(true) => {
+                if let Err(e) = crate::util::open_with_default_app(&crate::update::release_url(version)) {
+                    self.toast_error(format!("Couldn't open the release page: {e}"));
                 }
             }
+            Some(false) => {
+                self.settings.update_skipped = version.to_owned();
+                self.mark_settings_dirty();
+            }
+            None => {}
         }
     }
 

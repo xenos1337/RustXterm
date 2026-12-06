@@ -218,6 +218,9 @@ pub struct RustXtermApp {
     cpu_history: std::collections::HashMap<u64, statusbar::CpuHistory>,
     /// Effective keyboard shortcuts (defaults + `settings.keybindings`).
     keymap: crate::keybinds::Keymap,
+    /// A running update check, and whether the user asked for it (then the
+    /// result is always reported, not only a newer release).
+    update_check: Option<(crate::update::Pending, bool)>,
 }
 
 impl RustXtermApp {
@@ -285,8 +288,12 @@ impl RustXtermApp {
             window_title: "RustXterm".to_owned(),
             cpu_history: Default::default(),
             keymap: Default::default(),
+            update_check: None,
         };
         app.keymap.sync(&app.settings.keybindings);
+        if app.settings.check_for_updates && crate::util::unix_now().saturating_sub(app.settings.update_checked_at) >= 24 * 3600 {
+            app.start_update_check(ctx, false);
+        }
 
         if app.settings.restore_sessions_on_start {
             for id in app.settings.last_open_sessions.clone() {
@@ -312,6 +319,54 @@ impl RustXtermApp {
             }
         }
         app
+    }
+
+    // ------------------------------------------------------------------ updates
+
+    /// Look for a newer release in the background. A `manual` check also reports
+    /// "up to date" and errors; automatic ones stay quiet unless there is news.
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        match &mut self.update_check {
+            Some((_, running_manual)) => *running_manual |= manual,
+            None => self.update_check = Some((crate::update::spawn(ctx.clone()), manual)),
+        }
+    }
+
+    /// Take the result of a finished update check.
+    fn poll_update_check(&mut self) {
+        let Some((pending, manual)) = &self.update_check else { return };
+        let Some(outcome) = pending.lock().take() else { return };
+        let manual = *manual;
+        self.update_check = None;
+        let current = env!("CARGO_PKG_VERSION");
+        match outcome {
+            crate::update::Outcome::Latest(version) => {
+                self.settings.update_checked_at = crate::util::unix_now();
+                if crate::update::is_newer(&version, current) {
+                    if manual {
+                        // Asking again shows a skipped version too.
+                        self.settings.update_skipped.clear();
+                        self.toast(format!("RustXterm {version} is available (see the Home tab)"));
+                    }
+                    self.settings.update_available = version;
+                } else {
+                    self.settings.update_available.clear();
+                    if manual {
+                        self.toast(format!("RustXterm {current} is the latest version"));
+                    }
+                }
+                self.mark_settings_dirty();
+            }
+            crate::update::Outcome::Failed(e) if manual => self.toast_error(format!("Couldn't check for updates: {e}")),
+            crate::update::Outcome::Failed(_) => {}
+        }
+    }
+
+    /// The release the Home tab offers, if a newer one was found and not skipped.
+    fn offered_update(&self) -> Option<String> {
+        let version = &self.settings.update_available;
+        let offer = crate::update::is_newer(version, env!("CARGO_PKG_VERSION")) && *version != self.settings.update_skipped;
+        offer.then(|| version.clone())
     }
 
     // ------------------------------------------------------------------ helpers
@@ -922,6 +977,7 @@ impl eframe::App for RustXtermApp {
         crate::motion::set_reduced_motion(self.settings.reduce_motion);
         self.handle_shortcuts(&ctx);
         self.poll_tabs(&ctx);
+        self.poll_update_check();
         self.update_cpu_history();
         self.update_window_title(&ctx);
         self.top_bar(ui);
