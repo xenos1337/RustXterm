@@ -975,6 +975,7 @@ impl eframe::App for RustXtermApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         crate::motion::set_reduced_motion(self.settings.reduce_motion);
+        crate::ui_kit::hold_scroll_under_popups(&ctx);
         self.handle_shortcuts(&ctx);
         self.poll_tabs(&ctx);
         self.poll_update_check();

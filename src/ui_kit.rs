@@ -367,6 +367,25 @@ impl ComboBox {
     }
 }
 
+/// While a popup (combo list, menu) is open, the mouse wheel only scrolls the popup
+/// itself: anything under it would move the popup's anchor, and the popup with it,
+/// off its field. Call at the start of each frame, before any UI reads the wheel.
+pub fn hold_scroll_under_popups(ctx: &egui::Context) {
+    if !egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let over_popup = ctx
+        .pointer_hover_pos()
+        .and_then(|pos| ctx.layer_id_at(pos))
+        .is_some_and(|layer| layer.order == egui::Order::Foreground && egui::Popup::is_id_open(ctx, layer.id));
+    if !over_popup {
+        ctx.input_mut(|i| {
+            i.smooth_scroll_delta = egui::Vec2::ZERO;
+            i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+        });
+    }
+}
+
 /// A 1.5px chevron pointing down, turned by `turn` × 180°.
 fn paint_chevron_down(painter: &egui::Painter, center: egui::Pos2, turn: f32, color: Color32) {
     let (sin, cos) = (turn * std::f32::consts::PI).sin_cos();
@@ -763,6 +782,55 @@ mod tests {
             checkbox(ui, &mut checked, "Enable");
         });
         assert!(!checked, "Space toggles the focused checkbox");
+    }
+
+    #[test]
+    fn an_open_combo_list_keeps_the_page_under_it_from_scrolling() {
+        let ctx = egui::Context::default();
+        let mut choice = 0;
+        let field = std::cell::Cell::new(Rect::NOTHING);
+        let mut page = |ui: &mut Ui| {
+            hold_scroll_under_popups(ui.ctx());
+            egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                field.set(ComboBox::from_id_salt("font").selected_text("Font").show_ui(ui, |ui| {
+                    for i in 0..3 {
+                        combo_value(ui, &mut choice, i, format!("Font {i}"));
+                    }
+                }).response.rect);
+                for i in 0..60 {
+                    ui.label(format!("row {i}"));
+                }
+            });
+        };
+        let wheel = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, -3.0),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                },
+            ]
+        };
+        let wheel_and_settle = |page: &mut dyn FnMut(&mut Ui), pos| {
+            frame(&ctx, wheel(pos), page);
+            for _ in 0..30 {
+                frame(&ctx, vec![], page);
+            }
+        };
+        frame(&ctx, vec![], &mut page);
+        let start = field.get();
+        frame(&ctx, click_at(start.center()), &mut page);
+        frame(&ctx, vec![], &mut page);
+        assert!(egui::Popup::is_any_open(&ctx), "the list opened");
+        wheel_and_settle(&mut page, pos2(start.center().x, 190.0));
+        assert_eq!(field.get(), start, "the page stays put while the list is open");
+
+        egui::Popup::close_all(&ctx);
+        wheel_and_settle(&mut page, pos2(start.center().x, 190.0));
+        assert!(field.get().top() < start.top(), "with the list closed the wheel scrolls again");
     }
 
     #[test]
