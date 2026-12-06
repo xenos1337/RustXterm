@@ -1058,6 +1058,27 @@ impl SessionStore {
         self.normalize();
     }
 
+    /// Move sessions into `folder` (`""` is the top level). A name already taken there
+    /// gets a number ("name (2)"). Returns how many sessions moved.
+    pub fn move_sessions(&mut self, ids: &[Uuid], folder: &str) -> usize {
+        let folder = normalize_folder(folder);
+        let mut moved = 0;
+        for id in ids {
+            let Some(i) = self.sessions.iter().position(|s| s.id == *id && s.folder != folder) else { continue };
+            let name = self.sessions[i].name.clone();
+            // Take the session out first so it doesn't collide with itself.
+            let mut session = self.sessions.remove(i);
+            if !name.is_empty() {
+                session.name = self.unique_name(&folder, &name);
+            }
+            session.folder = folder.clone();
+            self.sessions.insert(i, session);
+            moved += 1;
+        }
+        self.normalize();
+        moved
+    }
+
     /// Unique session name within a folder ("name", "name (2)", ...).
     pub fn unique_name(&self, folder: &str, base: &str) -> String {
         let exists = |n: &str| {
@@ -1177,5 +1198,30 @@ mod tests {
         assert_eq!(store.unique_name("", "srv"), "srv (2)");
         assert_eq!(store.unique_name("", "other"), "other");
         assert_eq!(store.unique_name("folder", "srv"), "srv");
+    }
+
+    #[test]
+    fn moving_sessions_renames_on_clashes_only() {
+        let mut store = SessionStore::default();
+        let session = |name: &str, folder: &str| {
+            let mut s = Session::new(SessionKind::default());
+            s.name = name.into();
+            s.folder = folder.into();
+            s
+        };
+        let (web, db, there, unnamed) = (session("web", ""), session("db", "Old"), session("web", "Prod"), session("", ""));
+        for s in [&web, &db, &there, &unnamed] {
+            store.upsert(s.clone());
+        }
+        let ids = [web.id, db.id, there.id, unnamed.id];
+        assert_eq!(store.move_sessions(&ids, "/Prod/"), 3, "the one already in Prod stays put");
+        let get = |id| store.get(id).unwrap();
+        assert_eq!((get(web.id).folder.as_str(), get(web.id).name.as_str()), ("Prod", "web (2)"));
+        assert_eq!((get(db.id).folder.as_str(), get(db.id).name.as_str()), ("Prod", "db"));
+        assert_eq!(get(there.id).name, "web");
+        assert_eq!(get(unnamed.id).name, "", "an unnamed session keeps showing its address");
+        assert!(store.folders.contains(&"Prod".to_owned()));
+        assert_eq!(store.move_sessions(&[db.id], ""), 1);
+        assert_eq!(store.get(db.id).unwrap().folder, "");
     }
 }

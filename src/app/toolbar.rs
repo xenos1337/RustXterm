@@ -189,12 +189,9 @@ pub(super) fn ghost_button(ui: &mut Ui, rect: Rect, id: Id, glyph: Glyph, active
     resp
 }
 
-/// Small uppercase, letter-spaced section title in `TEXT_MUTED`.
+/// Small uppercase section title in `TEXT_MUTED`, at the font's own letter spacing.
 pub(super) fn section_title(text: &str) -> RichText {
-    RichText::new(text.to_uppercase())
-        .size(theme::FONT_SECTION)
-        .extra_letter_spacing(0.7)
-        .color(theme::TEXT_MUTED())
+    RichText::new(text.to_uppercase()).size(theme::FONT_SECTION).color(theme::TEXT_MUTED())
 }
 
 /// Text painted twice half a pixel apart: a semibold stand-in for the regular UI font.

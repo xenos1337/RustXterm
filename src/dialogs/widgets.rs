@@ -98,7 +98,6 @@ pub fn section_title(ui: &mut Ui, title: &str) {
         TextFormat {
             font_id: FontId::proportional(theme::FONT_SECTION),
             color: theme::TEXT_MUTED(),
-            extra_letter_spacing: 0.7,
             ..Default::default()
         },
     );

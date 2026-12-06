@@ -314,12 +314,19 @@ impl RustXtermApp {
                 }
                 answer.is_some()
             }
-            Modal::ConfirmDeleteSession(id) => {
-                let name = self.store.get(*id).map(|s| s.display_name()).unwrap_or_default();
-                let text = format!("\"{name}\" will be removed from your saved sessions.");
-                let answer = modal::confirm(ctx, "confirm-delete-session", "Delete session?", &text, "Delete", true);
+            Modal::ConfirmDeleteSessions(ids) => {
+                let (title, text) = match ids.as_slice() {
+                    [id] => {
+                        let name = self.store.get(*id).map(|s| s.display_name()).unwrap_or_default();
+                        ("Delete session?", format!("\"{name}\" will be removed from your saved sessions."))
+                    }
+                    _ => ("Delete sessions?", format!("{} sessions will be removed from your saved sessions.", ids.len())),
+                };
+                let answer = modal::confirm(ctx, "confirm-delete-session", title, &text, "Delete", true);
                 if answer == Some(true) {
-                    self.store.remove(*id);
+                    for id in ids.iter() {
+                        self.store.remove(*id);
+                    }
                     self.save_store();
                 }
                 answer.is_some()

@@ -16,11 +16,67 @@ const HEADER_H: f32 = 32.0;
 const ROW_INSET: f32 = 5.0;
 const INDENT: f32 = 14.0;
 
-/// Which tree entry is highlighted (kept in egui's memory, like a widget state).
-#[derive(Clone, PartialEq)]
-enum TreeSelection {
-    Session(Uuid),
-    Folder(String),
+/// What is selected in the session tree (kept in egui's memory, like a widget state).
+/// Several sessions can be selected at once; a folder is selected on its own.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TreeSelection {
+    sessions: Vec<Uuid>,
+    folder: Option<String>,
+    /// Where a Shift+click range starts: the last session clicked without Shift.
+    anchor: Option<Uuid>,
+}
+
+impl TreeSelection {
+    fn folder(folder: &str) -> Self {
+        TreeSelection { folder: Some(folder.to_owned()), ..TreeSelection::default() }
+    }
+
+    fn session(id: Uuid) -> Self {
+        TreeSelection { sessions: vec![id], anchor: Some(id), folder: None }
+    }
+
+    /// A click on session `id`, with the sessions in the order the tree shows them.
+    /// A plain click selects it alone, Ctrl+click (Cmd on macOS) adds or removes it,
+    /// Shift+click selects the range from the anchor, and Ctrl+Shift+click adds that range.
+    fn click(&mut self, id: Uuid, modifiers: Modifiers, order: &[Uuid]) {
+        let range = modifiers.shift.then(|| {
+            let from = order.iter().position(|s| Some(*s) == self.anchor)?;
+            let to = order.iter().position(|s| *s == id)?;
+            Some(&order[from.min(to)..=from.max(to)])
+        });
+        self.folder = None;
+        match range.flatten() {
+            Some(range) => {
+                if !modifiers.command {
+                    self.sessions.clear();
+                }
+                for s in range {
+                    if !self.sessions.contains(s) {
+                        self.sessions.push(*s);
+                    }
+                }
+            }
+            None if modifiers.command => {
+                match self.sessions.iter().position(|s| *s == id) {
+                    Some(i) => {
+                        self.sessions.remove(i);
+                    }
+                    None => self.sessions.push(id),
+                }
+                self.anchor = Some(id);
+            }
+            None => *self = TreeSelection::session(id),
+        }
+    }
+}
+
+/// One frame of the session tree: the selection being edited, the sessions in the order
+/// they are shown, and a click to apply once the whole tree is laid out (a Shift+click
+/// range can reach rows below the clicked one).
+struct TreeFrame {
+    selection: TreeSelection,
+    order: Vec<Uuid>,
+    click: Option<(Uuid, Modifiers)>,
 }
 
 fn selection_id() -> Id {
@@ -236,6 +292,9 @@ impl RustXtermApp {
 
         let body = Rect::from_min_max(pos2(panel.left(), header.bottom()), panel.max);
         let filter = self.quick_connect.trim().to_lowercase();
+        let mut selection: TreeSelection = ui.data(|d| d.get_temp(selection_id())).unwrap_or_default();
+        selection.sessions.retain(|id| self.store.get(*id).is_some());
+        let mut tree = TreeFrame { selection, order: Vec::new(), click: None };
         ui.scope_builder(
             UiBuilder::new().id_salt("sessions-tree").max_rect(body).layout(Layout::top_down(Align::Min)),
             |ui| {
@@ -246,7 +305,7 @@ impl RustXtermApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if filter.is_empty() {
-                            self.folder_contents(ui, "", 0, None);
+                            self.folder_contents(ui, "", 0, None, &mut tree);
                         } else {
                             let matches = self.matching_sessions(&filter);
                             if matches.is_empty() {
@@ -258,7 +317,7 @@ impl RustXtermApp {
                                     );
                                 });
                             }
-                            self.folder_contents(ui, "", 0, Some(&matches));
+                            self.folder_contents(ui, "", 0, Some(&matches), &mut tree);
                         }
                         if self.store.sessions.is_empty() && filter.is_empty() {
                             self.sessions_empty_state(ui);
@@ -268,13 +327,17 @@ impl RustXtermApp {
                         if rest.height() > 0.0 {
                             let resp = ui.allocate_rect(rest, Sense::click());
                             if resp.clicked() {
-                                ui.data_mut(|d| d.remove::<TreeSelection>(selection_id()));
+                                tree.selection = TreeSelection::default();
                             }
                             resp.context_menu(|ui| self.folder_menu(ui, ""));
                         }
                     });
             },
         );
+        if let Some((id, modifiers)) = tree.click {
+            tree.selection.click(id, modifiers, &tree.order);
+        }
+        ui.data_mut(|d| d.insert_temp(selection_id(), tree.selection));
     }
 
     fn sessions_empty_state(&mut self, ui: &mut Ui) {
@@ -470,8 +533,7 @@ impl RustXtermApp {
 
     /// Sub-folders then sessions of `folder`. With `only`, just the listed sessions
     /// (and the folders leading to them, expanded) are shown.
-    pub(super) fn folder_contents(&mut self, ui: &mut Ui, folder: &str, depth: usize, only: Option<&[Uuid]>) {
-        let selection: Option<TreeSelection> = ui.data(|d| d.get_temp(selection_id()));
+    fn folder_contents(&mut self, ui: &mut Ui, folder: &str, depth: usize, only: Option<&[Uuid]>, tree: &mut TreeFrame) {
         let mut children: Vec<String> = self
             .store
             .folders
@@ -491,18 +553,20 @@ impl RustXtermApp {
             let open_id = folder_open_id(&child);
             let open = only.is_some() || ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
             let icon = if open { Icon::FolderOpen } else { Icon::Folder };
-            let selected = selection == Some(TreeSelection::Folder(child.clone()));
+            let selected = tree.selection.folder.as_ref() == Some(&child);
             let row_id = Id::unique(("tree-folder", child.as_str()));
             let resp = self.tree_row(ui, row_id, depth, icon, theme::TEXT_DIM(), &name, &count.to_string(), Some(open), selected);
-            // Folders toggle on click (like modern file trees) and on double-click.
+            // Folders toggle on click (like modern file trees) and on double-click. With
+            // Ctrl/Cmd or Shift held they only open or close, keeping a multi-selection.
             if resp.clicked() {
-                ui.data_mut(|d| {
-                    d.insert_temp(open_id, !open);
-                    d.insert_temp(selection_id(), TreeSelection::Folder(child.clone()));
-                });
+                ui.data_mut(|d| d.insert_temp(open_id, !open));
+                let modifiers = ui.input(|i| i.modifiers);
+                if !(modifiers.command || modifiers.shift) {
+                    tree.selection = TreeSelection::folder(&child);
+                }
             }
             if resp.secondary_clicked() {
-                ui.data_mut(|d| d.insert_temp(selection_id(), TreeSelection::Folder(child.clone())));
+                tree.selection = TreeSelection::folder(&child);
             }
             resp.context_menu(|ui| self.folder_menu(ui, &child));
             if open {
@@ -510,7 +574,7 @@ impl RustXtermApp {
                 let t = motion::appear(ui.ctx(), row_id.with("children"), motion::NORMAL);
                 ui.scope(|ui| {
                     ui.multiply_opacity(motion::fade_in(t));
-                    self.folder_contents(ui, &child, depth + 1, only);
+                    self.folder_contents(ui, &child, depth + 1, only, tree);
                 });
             }
         }
@@ -523,7 +587,8 @@ impl RustXtermApp {
             .collect();
         sessions.sort_by_key(|s| s.1.to_lowercase());
         for (id, name, ty, target, comment) in sessions {
-            let selected = selection == Some(TreeSelection::Session(id));
+            tree.order.push(id);
+            let selected = tree.selection.sessions.contains(&id);
             let row_id = Id::unique(("tree-session", id));
             let icon = crate::icons::for_session(ty);
             let resp = self.tree_row(ui, row_id, depth, icon, theme::session_tint(ty), &name, &target, None, selected);
@@ -532,13 +597,57 @@ impl RustXtermApp {
             } else {
                 resp.on_hover_text(comment.as_str())
             };
-            if resp.clicked() || resp.secondary_clicked() {
-                ui.data_mut(|d| d.insert_temp(selection_id(), TreeSelection::Session(id)));
+            if resp.clicked() {
+                tree.click = Some((id, ui.input(|i| i.modifiers)));
+            }
+            // Right-clicking inside a multi-selection keeps it; elsewhere it selects that row.
+            if resp.secondary_clicked() && !selected {
+                tree.selection = TreeSelection::session(id);
             }
             if resp.double_clicked() {
                 self.pending.push(Action::OpenSaved(id));
             }
-            resp.context_menu(|ui| self.session_menu(ui, id, &target));
+            let selection = &tree.selection.sessions;
+            if selection.len() > 1 && selection.contains(&id) {
+                let ids = selection.clone();
+                resp.context_menu(|ui| self.selection_menu(ui, &ids));
+            } else {
+                resp.context_menu(|ui| self.session_menu(ui, id, &target));
+            }
+        }
+    }
+
+    /// "Move to folder" submenu: the top level and every folder.
+    fn move_menu(&mut self, ui: &mut Ui, ids: &[Uuid]) {
+        let mut folders: Vec<String> = self.store.folders.iter().filter(|f| !f.is_empty()).cloned().collect();
+        folders.sort_by_key(|f| f.to_lowercase());
+        super::menu::submenu(ui, Some(Icon::Folder), "Move to folder", |ui| {
+            let targets = std::iter::once(("Top level", "")).chain(folders.iter().map(|f| (f.as_str(), f.as_str())));
+            for (label, folder) in targets {
+                let here = ids.iter().all(|id| self.store.get(*id).is_some_and(|s| s.folder == folder));
+                if menu_item(ui, None, label, "", !here).clicked() {
+                    self.pending.push(Action::MoveSessions { ids: ids.to_vec(), folder: folder.to_owned() });
+                    ui.close();
+                }
+            }
+        });
+    }
+
+    /// Context menu of a multi-selection in the session tree.
+    fn selection_menu(&mut self, ui: &mut Ui, ids: &[Uuid]) {
+        compact_menu(ui);
+        let n = ids.len();
+        if menu_item(ui, Some(Icon::StartTerminal), &format!("Connect {n} sessions"), "", true).clicked() {
+            for id in ids {
+                self.pending.push(Action::OpenSaved(*id));
+            }
+            ui.close();
+        }
+        self.move_menu(ui, ids);
+        ui.separator();
+        if menu_item(ui, Some(Icon::Delete), &format!("Delete {n} sessions"), "", true).clicked() {
+            self.modal = Some(Modal::ConfirmDeleteSessions(ids.to_vec()));
+            ui.close();
         }
     }
 
@@ -560,10 +669,61 @@ impl RustXtermApp {
             ui.ctx().copy_text(target.to_owned());
             ui.close();
         }
+        self.move_menu(ui, &[id]);
         ui.separator();
         if menu_item(ui, Some(Icon::Delete), "Delete", "", true).clicked() {
-            self.modal = Some(Modal::ConfirmDeleteSession(id));
+            self.modal = Some(Modal::ConfirmDeleteSessions(vec![id]));
             ui.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: Modifiers = Modifiers::NONE;
+    const CTRL: Modifiers = Modifiers::COMMAND;
+    const SHIFT: Modifiers = Modifiers::SHIFT;
+
+    #[test]
+    fn clicks_build_a_multi_selection() {
+        let ids: Vec<Uuid> = (0..5).map(|_| Uuid::new_v4()).collect();
+        let mut sel = TreeSelection::folder("Prod");
+
+        sel.click(ids[1], PLAIN, &ids);
+        assert_eq!(sel, TreeSelection::session(ids[1]), "a plain click selects one session and drops the folder");
+
+        sel.click(ids[3], CTRL, &ids);
+        assert_eq!(sel.sessions, [ids[1], ids[3]]);
+        sel.click(ids[1], CTRL, &ids);
+        assert_eq!(sel.sessions, [ids[3]], "Ctrl+click removes a selected session");
+        assert_eq!(sel.anchor, Some(ids[1]), "and, like Explorer, moves the anchor there");
+
+        // Shift selects from the last Ctrl/plain click, both up and down the tree.
+        sel.click(ids[3], PLAIN, &ids);
+        sel.click(ids[0], SHIFT, &ids);
+        assert_eq!(sel.sessions, [ids[0], ids[1], ids[2], ids[3]]);
+        sel.click(ids[4], SHIFT, &ids);
+        assert_eq!(sel.sessions, [ids[3], ids[4]], "the range is redrawn from the same anchor");
+
+        sel.click(ids[0], PLAIN, &ids);
+        sel.click(ids[3], CTRL | SHIFT, &ids);
+        assert_eq!(sel.sessions, [ids[0], ids[1], ids[2], ids[3]]);
+        sel.click(ids[4], CTRL, &ids);
+        sel.click(ids[4], CTRL | SHIFT, &ids);
+        assert_eq!(sel.sessions.len(), 5, "Ctrl+Shift adds a range without dropping anything");
+    }
+
+    #[test]
+    fn shift_click_without_a_visible_anchor_selects_one() {
+        let ids: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
+        let mut sel = TreeSelection::default();
+        sel.click(ids[2], SHIFT, &ids);
+        assert_eq!(sel, TreeSelection::session(ids[2]));
+        // The anchor is inside a folder that has since been closed.
+        let mut sel = TreeSelection::session(Uuid::new_v4());
+        sel.click(ids[0], SHIFT, &ids);
+        assert_eq!(sel, TreeSelection::session(ids[0]));
     }
 }

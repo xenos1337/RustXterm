@@ -145,7 +145,8 @@ enum Modal {
     ConfirmPaste { tab: u64, text: String },
     /// "Print terminal output" sends the tab's text to the default printer.
     ConfirmPrint { tab: u64 },
-    ConfirmDeleteSession(Uuid),
+    /// Delete saved sessions (one, or a multi-selection from the session tree).
+    ConfirmDeleteSessions(Vec<Uuid>),
     ConfirmDeleteFolder(String),
     RenameFolder { folder: String, name: String },
     NewFolder { parent: String, name: String },
@@ -183,6 +184,8 @@ enum Action {
     QuickConnect(String),
     /// Turn output highlighting on or off in every terminal (and save it).
     ToggleHighlight,
+    /// Move saved sessions into a folder (`""` is the top level).
+    MoveSessions { ids: Vec<Uuid>, folder: String },
 }
 
 pub struct RustXtermApp {
@@ -811,6 +814,11 @@ impl RustXtermApp {
                         if running && !t.sftp_only && !t.multiexec_excluded {
                             t.terminal.send_input(bytes.clone());
                         }
+                    }
+                }
+                Action::MoveSessions { ids, folder } => {
+                    if self.store.move_sessions(&ids, &folder) > 0 {
+                        self.save_store();
                     }
                 }
                 Action::ToggleHighlight => {
