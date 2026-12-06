@@ -1,5 +1,5 @@
 //! Popups for questions from session backends (host keys, TLS certificates,
-//! saving passwords), MobaXterm style: what happened, the details to check,
+//! saving passwords): what happened, the details to check,
 //! and Accept / Accept once / Decline buttons.
 //!
 //! These popups appear on their own (while the user may be typing), so input is

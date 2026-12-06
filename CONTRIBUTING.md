@@ -4,15 +4,15 @@ Thanks for helping. This page covers building, testing and how the code is laid 
 
 ## Build and run
 
-You need a stable Rust toolchain (Rust 1.88 or newer).
+You need a stable Rust toolchain (Rust 1.96 or newer).
 
 ```sh
 cargo run            # debug build
 cargo build --release
 ```
 
-On Linux you also need the usual GUI development packages (X11/Wayland, `libxkbcommon`)
-and, for saved passwords, a Secret Service (GNOME Keyring, KWallet). See README.md.
+Platform prerequisites (a C compiler on Linux, Build Tools on Windows, the Xcode
+Command Line Tools on macOS) are listed in README.md.
 
 ## Tests
 

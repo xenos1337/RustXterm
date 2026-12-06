@@ -132,12 +132,12 @@ fn about_contents(ui: &mut Ui) {
         });
     });
     ui.add_space(6.0);
-    ui.label("A MobaXterm-style terminal for Windows, macOS and Linux, written in Rust.");
+    ui.label("A remote terminal with a built-in SFTP browser, for Windows, macOS and Linux.");
     ui.add_space(4.0);
     for line in [
         "Tabbed terminals with full xterm emulation (alacritty_terminal)",
         "SSH with keys, agent, passwords, 2FA, jump hosts, tunnels, X11 forwarding",
-        "Graphical SFTP browser with drag & drop, remote editing",
+        "File browser for SFTP, FTP/FTPS, S3 and local folders, with drag & drop",
         if cfg!(windows) {
             "Telnet, serial ports, local shells (PowerShell, cmd, WSL, Git Bash)"
         } else {

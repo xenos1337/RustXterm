@@ -143,7 +143,7 @@ pub fn set_connected(status: &SharedStatus) {
     status.lock().state = ConnState::Connected;
 }
 
-/// Mark the session as finished and print the MobaXterm-style footer.
+/// Mark the session as finished and print the "Session stopped" footer.
 pub fn finish(feeder: &Feeder, status: &SharedStatus, reason: &str) {
     {
         let mut s = status.lock();

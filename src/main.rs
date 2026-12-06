@@ -1,4 +1,4 @@
-//! RustXterm: a MobaXterm-style terminal and remote-session manager.
+//! RustXterm: a remote terminal and session manager with a built-in SFTP browser.
 //!
 //! Entry point: parses the command line and starts the eframe window. The UI lives in
 //! [`app`], the session backends (local shells, SSH, Telnet, serial, file browsers) in

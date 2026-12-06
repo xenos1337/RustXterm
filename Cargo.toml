@@ -2,9 +2,9 @@
 name = "rustxterm"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.96"
 authors = ["xenos"]
-description = "A MobaXterm-style terminal and remote-session manager: SSH, SFTP, Telnet, serial, local shells, RDP/VNC launchers"
+description = "A cross-platform remote terminal with a built-in SFTP browser: SSH, Telnet, serial and local shells in tabs, plus FTP/S3 file browsing, tunnels and X11 forwarding"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/xenos1337/RustXterm"
 readme = "README.md"
