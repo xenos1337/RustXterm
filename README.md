@@ -8,7 +8,7 @@ Telnet, serial ports and local shells open as tabs in one window, next to a file
 for the server you're connected to. Written in Rust with [egui](https://github.com/emilk/egui)
 and [alacritty_terminal](https://github.com/alacritty/alacritty).
 
-> **Status:** early (0.1.0). Windows and Linux are tested; macOS builds but has seen the
+> **Status:** early development. Windows and Linux are tested; macOS builds but has seen the
 > least real use, so please report what doesn't work.
 
 ## Features
