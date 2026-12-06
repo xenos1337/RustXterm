@@ -20,15 +20,25 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
-/// Directory holding settings, sessions, known hosts and saved passwords.
-/// `RUSTXTERM_HOME` overrides it (portable installs, isolated tests).
+/// Folder next to the executable that turns on portable mode.
+pub const PORTABLE_DIR: &str = "RustXterm-data";
+
+/// Directory holding settings, sessions, known hosts and saved passwords:
+/// `RUSTXTERM_HOME` if set (isolated tests), else a `RustXterm-data` folder next
+/// to the executable if there is one (portable mode), else the user's config folder.
 pub fn data_dir() -> PathBuf {
+    let portable = || {
+        let dir = std::env::current_exe().ok()?.parent()?.join(PORTABLE_DIR);
+        dir.is_dir().then_some(dir)
+    };
     let dir = match std::env::var_os("RUSTXTERM_HOME").filter(|v| !v.is_empty()) {
         Some(custom) => PathBuf::from(custom),
-        None => dirs::config_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("RustXterm"),
+        None => portable().unwrap_or_else(|| {
+            dirs::config_dir()
+                .or_else(dirs::home_dir)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("RustXterm")
+        }),
     };
     let _ = std::fs::create_dir_all(&dir);
     dir

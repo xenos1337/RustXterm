@@ -65,28 +65,52 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build (Windows)
+      - name: Version
+        id: version
+        shell: bash
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" >> "$GITHUB_OUTPUT"
+      # Each OS: a portable build and an installer, named RustXterm-<version>-<os>-...
+      - name: Package (Windows)
         if: runner.os == 'Windows'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           cargo build --release
-          Compress-Archive -Path target/release/rustxterm.exe -DestinationPath ${{ matrix.artifact }}.zip
-      - name: Build (Linux)
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/rustxterm.exe "dist/RustXterm-$env:VERSION-windows-x64-portable.exe"
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          & $iscc /Q "/DAppVersion=$env:VERSION" packaging/windows/rustxterm.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: taiki-e/install-action@v2
         if: runner.os == 'Linux'
-        # tar keeps the executable bit, and the desktop entry comes along for install.sh users.
+        with:
+          tool: cargo-deb
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        # tar keeps the executable bit; the desktop entry and icon come along.
         run: |
           cargo build --release
-          tar -czf ${{ matrix.artifact }}.tar.gz -C target/release rustxterm \
-            -C "$PWD/packaging/linux" rustxterm.desktop -C "$PWD/assets" rustxterm.png
-      - name: Build RustXterm.app (macOS)
+          mkdir -p dist
+          tar -czf "dist/RustXterm-$VERSION-linux-x64.tar.gz" -C target/release rustxterm \
+            -C "$PWD/packaging/linux" rustxterm.desktop -C "$PWD/assets" rustxterm.png -C "$PWD" LICENSE
+          cargo deb --no-build --output "dist/RustXterm-$VERSION-linux-amd64.deb"
+      - name: Package (macOS)
         if: runner.os == 'macOS'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           sh packaging/macos/bundle.sh --universal
-          ditto -c -k --keepParent target/release/RustXterm.app ${{ matrix.artifact }}.zip
+          mkdir -p dist
+          ditto -c -k --keepParent target/release/RustXterm.app "dist/RustXterm-$VERSION-macos-universal.zip"
+          sh packaging/macos/dmg.sh "dist/RustXterm-$VERSION-macos-universal.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.artifact }}.*
-
+          path: dist/*
+          if-no-files-found: error
   # Every push to main (including merged pull requests) whose Cargo.toml version has no
   # tag yet publishes that version: tag vX.Y.Z, release notes, and the packages above.
   release:

@@ -30,9 +30,19 @@ and [alacritty_terminal](https://github.com/alacritty/alacritty).
 
 ## Install
 
-Download a build for Windows, macOS or Linux from the
-[Releases](https://github.com/xenos1337/RustXterm/releases) page, or build it yourself with
-a recent stable [Rust](https://rustup.rs) (1.96 or newer):
+Each [release](https://github.com/xenos1337/RustXterm/releases/latest) has an installer and a
+portable build for every OS:
+
+| | Installer | Portable |
+|---|---|---|
+| Windows 10+ | `…-windows-x64-setup.exe` | `…-windows-x64-portable.exe` |
+| macOS 11+ | `…-macos-universal.dmg` (drag to Applications) | `…-macos-universal.zip` |
+| Linux | `…-linux-amd64.deb` (Debian, Ubuntu) | `…-linux-x64.tar.gz` |
+
+The builds aren't code-signed yet: Windows may show a SmartScreen warning (More info ▸ Run
+anyway), and macOS needs right-click ▸ Open the first time.
+
+Or build it yourself with a recent stable [Rust](https://rustup.rs) (1.96 or newer):
 
 ```sh
 git clone https://github.com/xenos1337/RustXterm
@@ -79,7 +89,8 @@ Settings, sessions and known hosts are kept in:
 |---|---|---|
 | `%APPDATA%\RustXterm` | `~/Library/Application Support/RustXterm` | `~/.config/RustXterm` |
 
-Set `RUSTXTERM_HOME` to use another folder (for a portable install). Saved passwords are
+For a fully portable setup, create a folder named `RustXterm-data` next to the program:
+everything is then kept there instead (`RUSTXTERM_HOME` also picks a folder). Saved passwords are
 encrypted for your user account: with DPAPI on Windows, and with a key in the keychain
 (macOS) or Secret Service (Linux) elsewhere.
 

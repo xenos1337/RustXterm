@@ -11,6 +11,23 @@ readme = "README.md"
 keywords = ["terminal", "ssh", "sftp", "mobaxterm", "egui"]
 categories = ["command-line-utilities", "network-programming"]
 
+# Linux .deb (CI builds it with `cargo deb --no-build`). Graphics, keyboard and window
+# libraries are loaded at run time, so they're listed here; $auto adds the C runtime.
+[package.metadata.deb]
+maintainer = "xenos"
+section = "net"
+priority = "optional"
+depends = "$auto, libxkbcommon0, libegl1 | libvulkan1"
+extended-description = """\
+A remote terminal with a built-in SFTP browser: SSH, Telnet, serial ports and local \
+shells in tabs, plus FTP/FTPS and S3 file browsing, tunnels and X11 forwarding."""
+assets = [
+    ["target/release/rustxterm", "usr/bin/", "755"],
+    ["packaging/linux/rustxterm.desktop", "usr/share/applications/", "644"],
+    ["assets/rustxterm.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["LICENSE", "usr/share/doc/rustxterm/copyright", "644"],
+]
+
 [dependencies]
 alacritty_terminal = "0.26.0"
 anyhow = "1.0.105"

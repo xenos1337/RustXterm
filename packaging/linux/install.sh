@@ -19,7 +19,7 @@ cargo build --release --manifest-path "$root/Cargo.toml"
 install -Dm755 "$root/target/release/rustxterm" "$bin"
 install -Dm644 "$root/assets/rustxterm.png" "$icon"
 mkdir -p "$(dirname "$desktop")"
-sed "s|@EXEC@|$bin|" "$root/packaging/linux/rustxterm.desktop" >"$desktop"
+sed "s|^Exec=.*|Exec=$bin|" "$root/packaging/linux/rustxterm.desktop" >"$desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q "$data/applications" || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$data/icons/hicolor" 2>/dev/null || true
 echo "Installed $bin and a desktop entry."
