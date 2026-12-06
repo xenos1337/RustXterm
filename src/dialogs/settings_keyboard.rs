@@ -539,10 +539,13 @@ mod tests {
         assert!(raw.is_empty());
         page(&ctx, &mut settings, raw);
         assert!(!recorder(&ctx).active);
-        assert_eq!(
-            settings.keybindings.get("find"),
-            Some(&vec!["Ctrl+Shift+F".to_owned(), "Ctrl+Alt+F".to_owned()])
-        );
+        // The recorded key is added after Find's defaults (Cmd shortcuts first on macOS).
+        let expected: &[&str] = if crate::keybinds::MAC {
+            &["Cmd+F", "Cmd+Shift+F", "Ctrl+Option+F"]
+        } else {
+            &["Ctrl+Shift+F", "Ctrl+Alt+F"]
+        };
+        assert_eq!(settings.keybindings.get("find").cloned(), Some(expected.iter().map(|s| s.to_string()).collect()));
         // A plain letter is refused with a notice.
         ctx.data_mut(|d| d.get_temp_mut_or_default::<PageState>(state_id()).recording = Some(Command::Copy));
         page(&ctx, &mut settings, vec![]);

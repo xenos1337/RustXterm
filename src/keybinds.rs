@@ -421,9 +421,10 @@ impl Chord {
     }
 
     /// A default written for Windows, on this platform: on macOS Ctrl becomes
-    /// Cmd (Ctrl+Tab stays, as in every Mac app).
+    /// Cmd (Ctrl+Tab stays, as in every Mac app). Chords that already use Cmd are
+    /// macOS chords and stay as they are (Cmd+Ctrl+F must not become Cmd+F).
     pub fn for_platform(self) -> Chord {
-        if MAC && self.ctrl && self.key != Key::Tab {
+        if MAC && self.ctrl && !self.cmd && self.key != Key::Tab {
             Chord { ctrl: false, cmd: true, ..self }
         } else {
             self
@@ -845,6 +846,9 @@ mod mac_tests {
         assert_eq!(keymap.lookup(&c("Cmd+V")), Some(Command::Paste));
         assert_eq!(keymap.lookup(&c("Cmd+Option+T")), Some(Command::NewTerminal));
         assert_eq!(keymap.lookup(&c("Ctrl+Tab")), Some(Command::NextTab));
+        // Mac-written defaults keep their modifiers: Cmd+Ctrl+F is not Cmd+F.
+        assert_eq!(keymap.lookup(&c("Cmd+F")), Some(Command::Find));
+        assert_eq!(keymap.lookup(&c("Cmd+Ctrl+F")), Some(Command::Fullscreen));
         assert_eq!(keymap.label(Command::Copy), "Cmd+C");
         assert_eq!(c("Ctrl+Alt+T").to_string(), "Ctrl+Option+T");
         // The terminal's Control keys stay free.

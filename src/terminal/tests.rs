@@ -284,7 +284,8 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn copy_and_cut_events() {
-    let settings = Settings { copy_on_select: false, ..Settings::default() };
+    // Copying with Ctrl+C is on by default except on macOS (where Cmd+C copies).
+    let settings = Settings { copy_on_select: false, ctrl_c_copies_selection: true, ..Settings::default() };
     let (ctx, mut term, mut state, _rx) = focused(&settings);
     term.feeder().feed(b"hello world");
 
@@ -368,9 +369,10 @@ fn ctrl_backspace_depends_on_the_session() {
     let fixed = Settings { ctrl_backspace: crate::config::CtrlBackspace::EscDel, ..Settings::default() };
     let out = frame(&ctx, &mut term, &mut state, &fixed, false, bs);
     assert_eq!(out.input, vec![0x1b, 0x7f]);
-    // Alt as Meta can be turned off.
+    // Alt as Meta (on by default except on macOS, where Option types characters) can be turned off.
     let alt = Modifiers::ALT;
-    let out = frame_mods(&ctx, &mut term, &mut state, &settings, false, alt, vec![Event::Text("b".into())]);
+    let meta = Settings { alt_is_meta: true, ..Settings::default() };
+    let out = frame_mods(&ctx, &mut term, &mut state, &meta, false, alt, vec![Event::Text("b".into())]);
     assert_eq!(out.input, b"\x1bb");
     let plain = Settings { alt_is_meta: false, ..Settings::default() };
     let out = frame_mods(&ctx, &mut term, &mut state, &plain, false, alt, vec![Event::Text("b".into())]);
@@ -379,7 +381,8 @@ fn ctrl_backspace_depends_on_the_session() {
 
 #[test]
 fn altgr_typed_as_ctrl_alt_types_the_character() {
-    let settings = Settings::default();
+    // With Alt as Meta (the default except on macOS), as on Windows layouts with AltGr.
+    let settings = Settings { alt_is_meta: true, ..Settings::default() };
     let (ctx, mut term, mut state, _rx) = focused(&settings);
     let ctrl_alt = Modifiers::CTRL | Modifiers::ALT | Modifiers::COMMAND;
     crate::keylayout::test_layout::with_german(|| {
@@ -545,7 +548,7 @@ fn scrollbar_keeps_focus_and_scrolls_with_wheel() {
 
 #[test]
 fn ctrl_alt_letter_is_meta_control() {
-    let settings = Settings::default();
+    let settings = Settings { alt_is_meta: true, ..Settings::default() };
     let (ctx, mut term, mut state, _rx) = focused(&settings);
     let ctrl_alt = Modifiers::CTRL | Modifiers::ALT;
     let out = frame(&ctx, &mut term, &mut state, &settings, false, vec![key(Key::Q, ctrl_alt)]);

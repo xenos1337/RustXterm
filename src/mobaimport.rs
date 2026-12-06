@@ -512,8 +512,15 @@ build-box=#109#0%203.0.113.40%22%root%%-1%-1%%%%%0%0%0%_CurrentDrive_:\\run\\med
         let report = crate::keybinds::import_moba_hotkeys(&mut overrides, &parsed.hotkeys, parsed.shift_insert_pastes);
         assert_eq!(report.applied.len(), 2);
         assert_eq!(report.skipped, vec!["Start the X server".to_owned()]);
-        assert_eq!(overrides.get("paste"), Some(&vec!["Ctrl+Shift+V".to_owned()]));
-        assert_eq!(overrides.get("close_tab"), Some(&vec!["Ctrl+Shift+F4".to_owned(), "Ctrl+Shift+W".to_owned()]));
+        // MobaXterm's Ctrl keys become Cmd on macOS, where the Mac standards (Cmd+V, Cmd+W) stay first.
+        let strings = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let (paste, close): (&[&str], &[&str]) = if crate::keybinds::MAC {
+            (&["Cmd+V", "Cmd+Shift+V"], &["Cmd+W", "Cmd+Shift+F4", "Cmd+Shift+W"])
+        } else {
+            (&["Ctrl+Shift+V"], &["Ctrl+Shift+F4", "Ctrl+Shift+W"])
+        };
+        assert_eq!(overrides.get("paste").cloned(), strings(paste));
+        assert_eq!(overrides.get("close_tab").cloned(), strings(close));
         let none = parse_hotkeys("[Bookmarks]\r\nx=y\r\n");
         assert!(none.hotkeys.is_empty() && none.shift_insert_pastes);
     }
