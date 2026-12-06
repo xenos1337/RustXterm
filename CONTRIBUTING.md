@@ -68,6 +68,13 @@ Each module starts with a `//!` comment describing what it does; start there.
 - Add a test for new logic (parsers, protocol handling, key encoding, ...).
 - Never break a saved user's settings or sessions: bump `SETTINGS_VERSION` and migrate.
 
+## Releasing
+
+Releases are automatic. Bump `version` in `Cargo.toml` (run `cargo build` so `Cargo.lock`
+follows) and merge or push it to `main`. Once every CI job passes, CI tags the commit
+`vX.Y.Z` and publishes a GitHub release with the Windows, Linux and macOS builds and notes
+generated from the merged pull requests. Pushes that don't change the version don't release.
+
 ## Reporting bugs
 
 Open an issue with your OS and version, the session type, what you expected and what

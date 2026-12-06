@@ -30,8 +30,9 @@ and [alacritty_terminal](https://github.com/alacritty/alacritty).
 
 ## Install
 
-There are no prebuilt releases yet; build it with a recent stable
-[Rust](https://rustup.rs) (1.96 or newer):
+Download a build for Windows, macOS or Linux from the
+[Releases](https://github.com/xenos1337/RustXterm/releases) page, or build it yourself with
+a recent stable [Rust](https://rustup.rs) (1.96 or newer):
 
 ```sh
 git clone https://github.com/xenos1337/RustXterm
