@@ -341,16 +341,24 @@ impl RustXtermApp {
     }
 
     fn sessions_empty_state(&mut self, ui: &mut Ui) {
-        ui.add_space(12.0);
+        use crate::dialogs::widgets;
+        ui.add_space(18.0);
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
+                crate::icons::show_tinted(ui, Icon::SidebarSessions, 20.0, theme::TEXT_MUTED());
                 ui.label(RichText::new("No saved sessions yet").color(theme::TEXT_DIM()));
-                if ui.button("New session").clicked() {
+                ui.label(
+                    RichText::new("Create one, or import from MobaXterm.")
+                        .small()
+                        .color(theme::TEXT_MUTED()),
+                );
+                ui.add_space(2.0);
+                if widgets::primary_button(ui, "New session").clicked() {
                     self.pending.push(Action::NewSession { folder: String::new() });
                 }
-                if ui.button("Import from MobaXterm").clicked() {
+                if widgets::secondary_button(ui, "Import from MobaXterm").clicked() {
                     self.pending.push(Action::ImportMoba(None));
                 }
             });
@@ -468,15 +476,17 @@ impl RustXtermApp {
         let icon_rect = Rect::from_min_size(pos2(x0 + 14.0, cy - theme::ICON_SMALL / 2.0), vec2(theme::ICON_SMALL, theme::ICON_SMALL));
         paint_icon(painter, icon, icon_rect, tint);
         let text_left = icon_rect.right() + 7.0;
-        let detail_alpha = if expand.is_some() { 1.0 } else { hover };
-        let detail_galley = (!detail.is_empty() && detail_alpha > 0.0)
-            .then(|| truncate(painter, detail, theme::FONT_SMALL, theme::TEXT_MUTED(), rect.width() * 0.45));
-        let detail_w = detail_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0);
+        // The detail (a session's target) fades in on hover; its width follows the
+        // fade so the name's truncation never jumps.
+        let reveal = if expand.is_some() { 1.0 } else { hover };
+        let detail_galley = (!detail.is_empty() && reveal > 0.01)
+            .then(|| truncate(painter, detail, theme::FONT_SMALL, theme::TEXT_MUTED(), rect.width() * 0.45 * reveal));
+        let detail_w = detail_galley.as_ref().map_or(0.0, |g| g.size().x + 10.0 * reveal);
         let color = motion::mix(motion::mix(theme::TEXT_DIM(), theme::TEXT(), 0.75), theme::TEXT(), hover.max(sel));
         let name = truncate(painter, label, theme::FONT_BODY, color, rect.right() - 8.0 - detail_w - text_left);
         painter.galley(pos2(text_left, cy - name.size().y / 2.0), name, color);
         if let Some(g) = detail_galley {
-            let muted = theme::TEXT_MUTED().gamma_multiply(detail_alpha);
+            let muted = theme::TEXT_MUTED().gamma_multiply(reveal);
             painter.galley(pos2(rect.right() - 7.0 - g.size().x, cy - g.size().y / 2.0), g, muted);
         }
         resp
