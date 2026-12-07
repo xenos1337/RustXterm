@@ -12,6 +12,23 @@ const SEARCH_H: f32 = 34.0;
 const CARD_H: f32 = 48.0;
 const CARD_GAP: f32 = 6.0;
 const RECENT_MAX: usize = 9;
+/// Narrowest recent-session card that still reads (badge + name + target).
+const CARD_MIN_W: f32 = 150.0;
+
+/// Recent-session cards per row for a column `width` wide: three when there is
+/// room, otherwise as many as fit at [`CARD_MIN_W`] (down to one).
+fn card_columns(width: f32) -> usize {
+    (((width + CARD_GAP) / (CARD_MIN_W + CARD_GAP)) as usize).clamp(1, 3)
+}
+
+/// Height of `count` recent-session cards laid out in `cols` columns (0 when empty).
+fn cards_height(count: usize, cols: usize) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let rows = count.div_ceil(cols) as f32;
+    rows * CARD_H + (rows - 1.0) * CARD_GAP
+}
 
 fn truncated(painter: &Painter, text: &str, size: f32, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
@@ -60,17 +77,17 @@ impl RustXtermApp {
     /// Centered, airy home page.
     pub(super) fn home_ui(&mut self, ui: &mut Ui) {
         let recent = self.recent_sessions(RECENT_MAX);
-        let rows = recent.len().div_ceil(3).max(1) as f32;
+        let full = ui.max_rect();
+        let cols = card_columns((full.width() - 64.0).clamp(320.0, COLUMN_W));
+        let cards_h = cards_height(recent.len(), cols);
         let update = self.update_banner_version();
         let banners = usize::from(self.moba_ini.is_some()) + usize::from(update.is_some());
         let banner_h = banners as f32 * (40.0 + 20.0);
         let block_h = MARK + 14.0 + 30.0 + 2.0 + 16.0 + 22.0 + theme::BUTTON_H + 16.0 + SEARCH_H + 28.0 + 12.0 + 8.0
-            + rows * CARD_H
-            + (rows - 1.0) * CARD_GAP
+            + cards_h
             + banner_h
             + 28.0
             + 18.0;
-        let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, theme::BG_BASE());
         // The page fades in and rises a few pixels each time Home is shown.
         let t = motion::appear(ui.ctx(), Id::unique("home-page"), motion::NORMAL);
@@ -140,8 +157,8 @@ impl RustXtermApp {
                         theme::TEXT_MUTED(),
                     );
                 }
-                self.home_cards(ui, &recent, Rect::from_min_size(pos2(left, y), vec2(w, rows * CARD_H)));
-                y += rows * CARD_H + (rows - 1.0) * CARD_GAP;
+                self.home_cards(ui, &recent, Rect::from_min_size(pos2(left, y), vec2(w, cards_h)), cols);
+                y += cards_h;
 
                 if let Some(version) = update {
                     y += 20.0;
@@ -223,11 +240,12 @@ impl RustXtermApp {
         }
     }
 
-    /// Recent sessions as compact cards, three per row.
-    fn home_cards(&mut self, ui: &mut Ui, recent: &[(Uuid, String, SessionType)], area: Rect) {
-        let card_w = ((area.width() - 2.0 * CARD_GAP) / 3.0).floor();
+    /// Recent sessions as compact cards, `cols` per row.
+    fn home_cards(&mut self, ui: &mut Ui, recent: &[(Uuid, String, SessionType)], area: Rect, cols: usize) {
+        let cols = cols.max(1);
+        let card_w = ((area.width() - (cols - 1) as f32 * CARD_GAP) / cols as f32).floor();
         for (k, (id, name, ty)) in recent.iter().enumerate() {
-            let (col, row) = ((k % 3) as f32, (k / 3) as f32);
+            let (col, row) = ((k % cols) as f32, (k / cols) as f32);
             let rect = Rect::from_min_size(
                 pos2(area.left() + col * (card_w + CARD_GAP), area.top() + row * (CARD_H + CARD_GAP)),
                 vec2(card_w, CARD_H),
@@ -436,5 +454,23 @@ impl RustXtermApp {
             painter.text(pos2(x + kw + 6.0, y + 8.0), Align2::LEFT_CENTER, *label, font.clone(), theme::TEXT_MUTED());
             x += kw + 6.0 + lw + 24.0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_cards_reflow_with_the_column() {
+        assert_eq!(card_columns(COLUMN_W), 3);
+        assert_eq!(card_columns(462.0), 3, "the narrowest three-column layout");
+        assert_eq!(card_columns(450.0), 2);
+        assert_eq!(card_columns(320.0), 2, "the narrowest column the page draws");
+        assert_eq!(card_columns(150.0), 1);
+        assert_eq!(cards_height(0, 3), 0.0, "no reserved row when empty");
+        assert_eq!(cards_height(3, 3), CARD_H);
+        assert_eq!(cards_height(4, 3), 2.0 * CARD_H + CARD_GAP);
+        assert_eq!(cards_height(4, 2), 2.0 * CARD_H + CARD_GAP);
     }
 }

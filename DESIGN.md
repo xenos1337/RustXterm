@@ -52,14 +52,14 @@ tree/list row 24px, status bar 24px, buttons and inputs 26px, icon buttons 24px.
   FTP/SFTP/S3 `#E0AF68`, Serial `#FF9E64`, Shell `#A0A0AD`, WSL `#FF9E64`, File `#E0AF68`.
 
 ## Components
-- **Top bar** (40px, `BG_SURFACE`): left = search/quick-connect field with a
-  search icon and `Ctrl+K` hint; middle = tabs; right = icon buttons
+- **Top bar** (36px, `BG_SURFACE`): left = ☰ menu and search/quick-connect field
+  with a search icon and `Ctrl+K` hint; middle = tabs; right = icon buttons
   (new session, split, MultiExec, tunnels, settings) with tooltips.
 - **Tabs**: rounded 6px pills; inactive = transparent with `TEXT_DIM`; hover =
   `BG_HOVER`; active = `BG_ACTIVE` + `TEXT` + 2px accent underline; status dot
   (green/amber/red) + session icon + title; close button appears on hover.
 - **Sidebar** (`BG_SURFACE`): slim icon rail (Sessions, Files) + panel. Tree rows
-  26px, folder chevrons, session-type tinted icon, name, muted host on hover.
+  24px, folder chevrons, session-type tinted icon, name, muted host on hover.
 - **Home**: centered, airy: app mark, "Start local terminal" (primary) and
   "Recover previous sessions" (secondary) buttons, a large search field, recent
   sessions as compact cards in a 3-column grid.
@@ -67,7 +67,7 @@ tree/list row 24px, status bar 24px, buttons and inputs 26px, icon buttons 24px.
   (not boxes): icon + value in `TEXT_DIM`; CPU sparkline in `ACCENT`; values turn
   `WARN`/`BAD` past thresholds.
 - **Buttons**: primary = `ACCENT` fill with dark text; secondary = `BG_ELEVATED`
-  fill; ghost = transparent with hover fill. All 28px high, 6px radius.
+  fill; ghost = transparent with hover fill. All 26px high, 6px radius.
 - **Inputs**: `BG_BASE` fill, 1px `BORDER`, accent border on focus, 6px radius.
 - **MultiExec**: thin `WARN`-tinted banner with icon, message and two buttons;
   panes with a small header and the exclude checkbox.
