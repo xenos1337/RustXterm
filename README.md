@@ -77,9 +77,15 @@ shortcuts** lists them all, and **Settings ▸ Keyboard** changes any of them.
 **When a session ends** the tab stays open: press Enter to close it, R to reconnect, or S
 to save the output.
 
-**Updates:** once a day RustXterm asks GitHub whether a newer release exists, and if so
-the Home tab links to it. Nothing is downloaded or installed automatically. **Help ▸ Check
-for updates** checks right away, and **Settings ▸ General** turns the daily check off.
+**Updates:** once a day RustXterm asks GitHub whether a newer release exists. If so, it
+downloads it in the background, checks it against the release's SHA-256 checksums and
+installs it: the Home tab offers to restart right away, otherwise the new version runs the
+next time RustXterm starts. The portable Windows build and the Linux tarball replace their
+executable, the macOS app replaces its bundle, the Windows installer build runs the new
+setup silently, and the .deb install asks for your password (`pkexec`) when you restart.
+Where RustXterm can't write to its own folder, the Home tab links to the release page
+instead. **Help ▸ Check for updates** checks right away, and **Settings ▸ General** turns
+off the automatic install (the Home tab then asks first) or the daily check.
 
 ## Your data
 

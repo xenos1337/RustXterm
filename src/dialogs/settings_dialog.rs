@@ -191,7 +191,11 @@ impl SettingsDialog {
             ui.end_row();
 
             ui.label("Updates");
-            ui_kit::switch(ui, &mut s.check_for_updates, "Check GitHub for a new version once a day");
+            ui.vertical(|ui| {
+                ui_kit::switch(ui, &mut s.check_for_updates, "Check GitHub for a new version once a day");
+                ui_kit::switch(ui, &mut s.auto_update, "Download and install new versions automatically")
+                    .on_hover_text("The new version runs the next time RustXterm starts; Home offers to restart right away");
+            });
             ui.end_row();
 
             ui.label("Session logs");

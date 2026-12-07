@@ -446,6 +446,8 @@ pub struct Settings {
     pub restore_sessions_on_start: bool,
     /// Look for a newer release on GitHub at startup (at most once a day).
     pub check_for_updates: bool,
+    /// Download a newer release found by the check and install it in the app.
+    pub auto_update: bool,
 
     // SSH
     pub ssh_keepalive_secs: u64,
@@ -537,6 +539,7 @@ impl Default for Settings {
             sidebar_width: 260.0,
             restore_sessions_on_start: false,
             check_for_updates: true,
+            auto_update: true,
             ssh_keepalive_secs: 60,
             ssh_connect_timeout_secs: 15,
             ssh_remote_monitoring: true,

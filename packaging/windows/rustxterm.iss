@@ -3,7 +3,8 @@
 ; Output: dist\RustXterm-<version>-windows-x64-setup.exe
 ;
 ; Installs for the current user without admin rights (the setup offers an
-; all-users install too). Running a newer setup upgrades in place.
+; all-users install too). Running a newer setup upgrades in place; RustXterm's
+; in-app updater runs it silently (see src/update.rs).
 
 #ifndef AppVersion
   #define AppVersion "0.0.0"
@@ -49,3 +50,12 @@ Name: "{autodesktop}\RustXterm"; Filename: "{app}\rustxterm.exe"; Tasks: desktop
 
 [Run]
 Filename: "{app}\rustxterm.exe"; Description: "{cm:LaunchProgram,RustXterm}"; Flags: nowait postinstall skipifsilent
+; In-app updates run this setup with /VERYSILENT /RELAUNCH=1: start the new version
+; afterwards and reopen the sessions that were open.
+Filename: "{app}\rustxterm.exe"; Parameters: "--restore"; Flags: nowait runasoriginaluser; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
