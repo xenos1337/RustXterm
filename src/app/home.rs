@@ -61,7 +61,7 @@ impl RustXtermApp {
     pub(super) fn home_ui(&mut self, ui: &mut Ui) {
         let recent = self.recent_sessions(RECENT_MAX);
         let rows = recent.len().div_ceil(3).max(1) as f32;
-        let update = self.offered_update();
+        let update = self.update_banner_version();
         let banners = usize::from(self.moba_ini.is_some()) + usize::from(update.is_some());
         let banner_h = banners as f32 * (40.0 + 20.0);
         let block_h = MARK + 14.0 + 30.0 + 2.0 + 16.0 + 22.0 + theme::BUTTON_H + 16.0 + SEARCH_H + 28.0 + 12.0 + 8.0
@@ -271,22 +271,32 @@ impl RustXtermApp {
         }
     }
 
-    /// A quiet notice with a title, a detail line and two buttons. Returns
-    /// `Some(true)` when `primary` is clicked, `Some(false)` for `secondary`.
-    fn home_banner(ui: &mut Ui, rect: Rect, key: &str, text: (&str, &str), primary: &str, secondary: &str) -> Option<bool> {
+    /// A quiet notice with a title, a detail line and two buttons (or none, while
+    /// something is in progress). Returns `Some(true)` when the primary button is
+    /// clicked, `Some(false)` for the secondary one.
+    fn home_banner(ui: &mut Ui, rect: Rect, key: &str, text: (&str, &str), buttons: Option<(&str, &str)>) -> Option<bool> {
         let painter = ui.painter().clone();
         painter.rect_filled(rect, theme::RADIUS_CARD, theme::BG_SURFACE());
         painter.circle_filled(pos2(rect.left() + 16.0, rect.center().y), 3.0, theme::ACCENT());
+        let text_left = rect.left() + 28.0;
+        let Some((primary, secondary)) = buttons else {
+            let text_w = rect.right() - 14.0 - text_left;
+            let title = truncated(&painter, text.0, theme::FONT_BODY, theme::TEXT(), text_w);
+            let detail = truncated(&painter, text.1, theme::FONT_SMALL, theme::TEXT_MUTED(), text_w);
+            painter.galley(pos2(text_left, rect.center().y - title.size().y + 1.0), title, theme::TEXT());
+            painter.galley(pos2(text_left, rect.center().y + 1.0), detail, theme::TEXT_MUTED());
+            return None;
+        };
         let h = theme::BUTTON_H;
         let second_w = button_width(ui, secondary) - 21.0;
         let first_w = button_width(ui, primary) - 21.0;
         let second = Rect::from_min_size(pos2(rect.right() - 7.0 - second_w, rect.center().y - h / 2.0), vec2(second_w, h));
         let first = Rect::from_min_size(pos2(second.left() - 6.0 - first_w, second.top()), vec2(first_w, h));
-        let text_w = first.left() - 12.0 - (rect.left() + 28.0);
+        let text_w = first.left() - 12.0 - text_left;
         let title = truncated(&painter, text.0, theme::FONT_BODY, theme::TEXT(), text_w);
         let detail = truncated(&painter, text.1, theme::FONT_SMALL, theme::TEXT_MUTED(), text_w);
-        painter.galley(pos2(rect.left() + 28.0, rect.center().y - title.size().y + 1.0), title, theme::TEXT());
-        painter.galley(pos2(rect.left() + 28.0, rect.center().y + 1.0), detail, theme::TEXT_MUTED());
+        painter.galley(pos2(text_left, rect.center().y - title.size().y + 1.0), title, theme::TEXT());
+        painter.galley(pos2(text_left, rect.center().y + 1.0), detail, theme::TEXT_MUTED());
         let mut clicked = None;
         for (r, label, is_primary) in [(first, primary, true), (second, secondary, false)] {
             let button_id = Id::unique(("home-banner", key, label));
@@ -309,7 +319,7 @@ impl RustXtermApp {
     /// Quiet offer to import the MobaXterm configuration that was found.
     fn home_import_banner(&mut self, ui: &mut Ui, rect: Rect, path: &std::path::Path) {
         let text = ("MobaXterm configuration found", &*path.display().to_string());
-        match Self::home_banner(ui, rect, "import", text, "Import sessions", "Dismiss") {
+        match Self::home_banner(ui, rect, "import", text, Some(("Import sessions", "Dismiss"))) {
             Some(true) => self.pending.push(Action::ImportMoba(Some(path.to_path_buf()))),
             Some(false) => {
                 self.moba_ini = None;
@@ -320,21 +330,87 @@ impl RustXtermApp {
         }
     }
 
-    /// A newer release is out: link to its page, or skip that version.
+    /// The release the update banner is about, if it is shown.
+    pub(super) fn update_banner_version(&self) -> Option<String> {
+        if self.update_hidden {
+            return None;
+        }
+        self.update_job.as_ref().map(|job| job.version.clone()).or_else(|| self.offered_update())
+    }
+
+    /// A newer release is out: its download and install progress, or the offer to
+    /// install it (or, where RustXterm can't update itself, its release page).
     fn home_update_banner(&mut self, ui: &mut Ui, rect: Rect, version: &str) {
-        let title = format!("RustXterm {version} is available");
-        let detail = format!("You have {}. Download it from the release page.", env!("CARGO_PKG_VERSION"));
-        match Self::home_banner(ui, rect, "update", (&title, &detail), "Download", "Skip this version") {
-            Some(true) => {
-                if let Err(e) = crate::util::open_with_default_app(&crate::update::release_url(version)) {
-                    self.toast_error(format!("Couldn't open the release page: {e}"));
+        use crate::update::Stage;
+        let current = env!("CARGO_PKG_VERSION");
+        let stage = self.update_job.as_ref().filter(|job| job.version == version).map(|job| job.stage.lock().clone());
+        let installs_on_restart = self.update_method.as_ref().is_some_and(|m| m.installs_on_restart());
+        let installs_on_exit = self.update_method.as_ref().is_some_and(|m| m.installs_on_exit());
+        let can_install = self.update_method.is_some();
+        let ctx = ui.ctx().clone();
+        match stage {
+            Some(Stage::Downloading { received, total }) => {
+                let title = format!("Downloading RustXterm {version}…");
+                let detail = match total {
+                    Some(total) => format!("{} of {}", format_size(received), format_size(total)),
+                    None => format_size(received),
+                };
+                Self::home_banner(ui, rect, "update", (&title, &detail), None);
+                // A thin progress line along the bottom edge.
+                if let Some(total) = total.filter(|t| *t > 0) {
+                    let done = (received as f32 / total as f32).clamp(0.0, 1.0);
+                    let track = Rect::from_min_max(pos2(rect.left() + 28.0, rect.bottom() - 5.0), pos2(rect.right() - 14.0, rect.bottom() - 3.0));
+                    let painter = ui.painter();
+                    painter.rect_filled(track, 1.0, theme::BG_HOVER());
+                    painter.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * done, track.height())), 1.0, theme::ACCENT());
                 }
             }
-            Some(false) => {
-                self.settings.update_skipped = version.to_owned();
-                self.mark_settings_dirty();
+            Some(Stage::Ready) => {
+                let title = format!("RustXterm {version} is ready");
+                let detail = if installs_on_exit {
+                    "Restart to use it now, or it installs when you close RustXterm.".to_owned()
+                } else if installs_on_restart {
+                    "Restart RustXterm to install it.".to_owned()
+                } else {
+                    "Restart to use it now, or it starts next time.".to_owned()
+                };
+                match Self::home_banner(ui, rect, "update", (&title, &detail), Some(("Restart now", "Later"))) {
+                    Some(true) => self.request_update_restart(&ctx),
+                    Some(false) => self.update_hidden = true,
+                    None => {}
+                }
             }
-            None => {}
+            Some(Stage::Failed(error)) => {
+                let title = format!("Couldn't install RustXterm {version}");
+                match Self::home_banner(ui, rect, "update", (&title, &error), Some(("Try again", "Release page"))) {
+                    Some(true) => self.start_update(&ctx),
+                    Some(false) => self.open_release_page(version),
+                    None => {}
+                }
+            }
+            None => {
+                let title = format!("RustXterm {version} is available");
+                let (detail, primary) = if can_install {
+                    (format!("You have {current}."), "Update now")
+                } else {
+                    (format!("You have {current}. Download it from the release page."), "Download")
+                };
+                match Self::home_banner(ui, rect, "update", (&title, &detail), Some((primary, "Skip this version"))) {
+                    Some(true) if can_install => self.start_update(&ctx),
+                    Some(true) => self.open_release_page(version),
+                    Some(false) => {
+                        self.settings.update_skipped = version.to_owned();
+                        self.mark_settings_dirty();
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn open_release_page(&mut self, version: &str) {
+        if let Err(e) = crate::util::open_with_default_app(&crate::update::release_url(version)) {
+            self.toast_error(format!("Couldn't open the release page: {e}"));
         }
     }
 

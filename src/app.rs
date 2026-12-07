@@ -142,6 +142,8 @@ struct Toast {
 
 enum Modal {
     ConfirmExit { running: usize },
+    /// Restart into a downloaded update while sessions are running.
+    ConfirmUpdateRestart { running: usize },
     ConfirmPaste { tab: u64, text: String },
     /// "Print terminal output" sends the tab's text to the default printer.
     ConfirmPrint { tab: u64 },
@@ -226,6 +228,12 @@ pub struct RustXtermApp {
     /// A running update check, and whether the user asked for it (then the
     /// result is always reported, not only a newer release).
     update_check: Option<(crate::update::Pending, bool)>,
+    /// How this copy installs updates (`None`: only the release page is offered).
+    update_method: Option<crate::update::Method>,
+    /// The update being downloaded or waiting for a restart.
+    update_job: Option<crate::update::Job>,
+    /// The user chose "Later": no update banner until the next start.
+    update_hidden: bool,
 }
 
 impl RustXtermApp {
@@ -250,6 +258,7 @@ impl RustXtermApp {
 
         // Remote files opened for editing / .rdp files from earlier runs.
         std::thread::spawn(|| crate::util::clean_temp(Duration::from_secs(3 * 24 * 3600)));
+        std::thread::spawn(crate::update::clean_up);
 
         let store = SessionStore::load();
         let moba_ini = if settings.mobaxterm_imported {
@@ -294,13 +303,20 @@ impl RustXtermApp {
             cpu_history: Default::default(),
             keymap: Default::default(),
             update_check: None,
+            update_method: crate::update::method(),
+            update_job: None,
+            update_hidden: false,
         };
         app.keymap.sync(&app.settings.keybindings);
         if app.settings.check_for_updates && crate::util::unix_now().saturating_sub(app.settings.update_checked_at) >= 24 * 3600 {
             app.start_update_check(ctx, false);
         }
+        // A release found by an earlier run that wasn't installed yet.
+        app.auto_update(ctx);
 
-        if app.settings.restore_sessions_on_start {
+        // A restart into an update reopens the sessions that were open.
+        let restore = args.iter().any(|a| a == crate::update::RESTORE_ARG);
+        if app.settings.restore_sessions_on_start || restore {
             for id in app.settings.last_open_sessions.clone() {
                 if let Ok(uuid) = Uuid::parse_str(&id) && app.store.get(uuid).is_some() {
                     app.pending.push(Action::OpenSaved(uuid));
@@ -338,7 +354,7 @@ impl RustXtermApp {
     }
 
     /// Take the result of a finished update check.
-    fn poll_update_check(&mut self) {
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
         let Some((pending, manual)) = &self.update_check else { return };
         let Some(outcome) = pending.lock().take() else { return };
         let manual = *manual;
@@ -354,6 +370,7 @@ impl RustXtermApp {
                         self.toast(format!("RustXterm {version} is available (see the Home tab)"));
                     }
                     self.settings.update_available = version;
+                    self.auto_update(ctx);
                 } else {
                     self.settings.update_available.clear();
                     if manual {
@@ -372,6 +389,57 @@ impl RustXtermApp {
         let version = &self.settings.update_available;
         let offer = crate::update::is_newer(version, env!("CARGO_PKG_VERSION")) && *version != self.settings.update_skipped;
         offer.then(|| version.clone())
+    }
+
+    /// Start installing the offered release when updates are automatic.
+    fn auto_update(&mut self, ctx: &egui::Context) {
+        if self.settings.check_for_updates && self.settings.auto_update {
+            self.start_update(ctx);
+        }
+    }
+
+    /// Download and install the offered release in the background (once).
+    fn start_update(&mut self, ctx: &egui::Context) {
+        let (Some(version), Some(method)) = (self.offered_update(), self.update_method.clone()) else { return };
+        let running = self.update_job.as_ref().is_some_and(|job| !matches!(*job.stage.lock(), crate::update::Stage::Failed(_)));
+        if !running {
+            self.update_job = Some(crate::update::start(ctx.clone(), version, method));
+        }
+    }
+
+    /// Announce an update that finished downloading.
+    fn poll_update_job(&mut self) {
+        let Some(job) = &mut self.update_job else { return };
+        if *job.stage.lock() == crate::update::Stage::Ready && !job.announced {
+            job.announced = true;
+            let text = format!("RustXterm {} is ready: restart to use it (see the Home tab)", job.version);
+            self.toast(text);
+        }
+    }
+
+    /// "Restart now": ask first when sessions would be closed.
+    fn request_update_restart(&mut self, ctx: &egui::Context) {
+        let running = self.running_sessions();
+        if self.settings.confirm_exit && running > 0 {
+            self.modal = Some(Modal::ConfirmUpdateRestart { running });
+        } else {
+            self.restart_for_update(ctx);
+        }
+    }
+
+    /// Close RustXterm and start the new version (or the setup that installs it).
+    fn restart_for_update(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.update_job.take() else { return };
+        // Saved first: the new version may start before this one has exited.
+        self.remember_open_sessions();
+        if let Err(e) = job.finish(true) {
+            self.toast_error(format!("Couldn't restart into the update: {e}"));
+            self.update_job = Some(job);
+            return;
+        }
+        self.allow_close = true;
+        self.save_on_exit();
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, ViewportCommand::Close);
     }
 
     // ------------------------------------------------------------------ helpers
@@ -963,7 +1031,8 @@ impl RustXtermApp {
         }
     }
 
-    fn save_on_exit(&mut self) {
+    /// Save settings with the list of saved sessions that are open.
+    fn remember_open_sessions(&mut self) {
         self.settings.last_open_sessions = self
             .tabs
             .iter()
@@ -971,6 +1040,10 @@ impl RustXtermApp {
             .filter_map(|t| t.saved_id.map(|id| id.to_string()))
             .collect();
         self.save_settings();
+    }
+
+    fn save_on_exit(&mut self) {
+        self.remember_open_sessions();
         for t in self.tabs.iter().filter_map(Tab::term) {
             t.terminal.send(BackendCmd::Close);
         }
@@ -998,7 +1071,8 @@ impl eframe::App for RustXtermApp {
         crate::ui_kit::hold_scroll_under_popups(&ctx);
         self.handle_shortcuts(&ctx);
         self.poll_tabs(&ctx);
-        self.poll_update_check();
+        self.poll_update_check(&ctx);
+        self.poll_update_job();
         self.update_cpu_history();
         self.update_window_title(&ctx);
         self.top_bar(ui);
@@ -1025,6 +1099,13 @@ impl eframe::App for RustXtermApp {
     fn on_exit(&mut self) {
         if !self.allow_close {
             self.save_on_exit();
+        }
+        // A downloaded setup that needs no elevation installs once RustXterm is closed.
+        if let Some(job) = self.update_job.take()
+            && job.method.installs_on_exit()
+            && *job.stage.lock() == crate::update::Stage::Ready
+        {
+            let _ = job.finish(false);
         }
     }
 }

@@ -362,6 +362,14 @@ impl RustXtermApp {
                     None => false,
                 }
             }
+            Modal::ConfirmUpdateRestart { running } => {
+                let text = format!("{running} session(s) are still running and will be closed.");
+                let answer = modal::confirm(ctx, "confirm-update-restart", "Restart to update?", &text, "Restart", true);
+                if answer == Some(true) {
+                    self.restart_for_update(ctx);
+                }
+                answer.is_some()
+            }
             Modal::ConfirmPaste { tab, text } => match paste_dialog(ctx, text) {
                 Some(paste) => {
                     if paste {
