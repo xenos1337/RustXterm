@@ -19,6 +19,7 @@ use crate::terminal::{BackendCmd, Feeder};
 pub struct S3Options {
     pub params: S3Params,
     pub password_policy: PasswordPolicy,
+    pub require_hybrid_tls: bool,
 }
 
 impl S3Options {
@@ -26,6 +27,7 @@ impl S3Options {
         S3Options {
             params: params.clone(),
             password_policy: settings.password_policy,
+            require_hybrid_tls: settings.require_hybrid_tls,
         }
     }
 }
@@ -35,11 +37,15 @@ pub fn spawn(opts: S3Options, feeder: Feeder, status: SharedStatus) -> Unbounded
     spawn_session(feeder, status, move |p| run(opts, p, st))
 }
 
+fn is_http(endpoint: &str) -> bool {
+    endpoint.split_once("://").is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("http"))
+}
+
 /// Host and port of an endpoint URL, for the credential key.
 fn host_port(endpoint: &str) -> (String, u16) {
     let rest = endpoint.split("://").nth(1).unwrap_or(endpoint);
     let authority = rest.split('/').next().unwrap_or(rest);
-    let default = if endpoint.starts_with("http://") { 80 } else { 443 };
+    let default = if is_http(endpoint) { 80 } else { 443 };
     match authority.rsplit_once(':') {
         Some((h, p)) if !h.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
             (h.to_owned(), p.parse().unwrap_or(default))
@@ -60,6 +66,9 @@ async fn run(opts: S3Options, mut p: LinePrompter, status: SharedStatus) -> anyh
     let endpoint = params.effective_endpoint();
     if endpoint.is_empty() {
         bail!("No endpoint URL configured");
+    }
+    if opts.require_hybrid_tls && is_http(&endpoint) {
+        bail!("This policy requires hybrid TLS. Select an HTTPS endpoint for S3.");
     }
     let region = params.effective_region();
     let access_key = params.access_key_id.trim().to_owned();
@@ -82,6 +91,7 @@ async fn run(opts: S3Options, mut p: LinePrompter, status: SharedStatus) -> anyh
         };
         let fs = S3Fs::new(S3Config {
             endpoint: endpoint.clone(),
+            require_hybrid_tls: opts.require_hybrid_tls,
             region: region.clone(),
             access_key: access_key.clone(),
             secret_key: secret.clone(),

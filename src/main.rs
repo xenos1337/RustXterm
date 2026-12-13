@@ -30,6 +30,22 @@ mod update;
 mod util;
 
 fn main() -> eframe::Result<()> {
+    // The staged update must start without opening a window or touching settings.
+    if std::env::args_os().skip(1).eq([std::ffi::OsStr::new("--version")]) {
+        println!("RustXterm {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    // A GUI installer has no stdout. Report the exact version match by exit code.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-update")) {
+        if !std::env::args_os().skip(2).eq([std::ffi::OsStr::new(env!("CARGO_PKG_VERSION"))]) {
+            std::process::exit(1);
+        }
+        // The installer must distinguish success from programs which
+        // ignore the argument and return zero (see rustxterm.iss).
+        std::process::exit(73);
+    }
+
     // Start the network runtime before any window exists.
     let _ = util::runtime();
     let settings = config::Settings::load();

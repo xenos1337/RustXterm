@@ -190,6 +190,12 @@ enum Action {
     MoveSessions { ids: Vec<Uuid>, folder: String },
 }
 
+struct UpdateCheck {
+    pending: crate::update::Pending,
+    manual: bool,
+    require_hybrid_tls: bool,
+}
+
 pub struct RustXtermApp {
     settings: Settings,
     settings_dirty: Option<Instant>,
@@ -227,7 +233,7 @@ pub struct RustXtermApp {
     keymap: crate::keybinds::Keymap,
     /// A running update check, and whether the user asked for it (then the
     /// result is always reported, not only a newer release).
-    update_check: Option<(crate::update::Pending, bool)>,
+    update_check: Option<UpdateCheck>,
     /// How this copy installs updates (`None`: only the release page is offered).
     update_method: Option<crate::update::Method>,
     /// The update being downloaded or waiting for a restart.
@@ -347,17 +353,37 @@ impl RustXtermApp {
     /// Look for a newer release in the background. A `manual` check also reports
     /// "up to date" and errors; automatic ones stay quiet unless there is news.
     fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
-        match &mut self.update_check {
-            Some((_, running_manual)) => *running_manual |= manual,
-            None => self.update_check = Some((crate::update::spawn(ctx.clone()), manual)),
+        self.request_update_check(manual, |required| crate::update::spawn(ctx.clone(), required));
+    }
+
+    fn request_update_check(&mut self, manual: bool, start: impl FnOnce(bool) -> crate::update::Pending) {
+        let required = self.settings.require_hybrid_tls;
+        if let Some(check) = &mut self.update_check && check.require_hybrid_tls == required {
+            check.manual |= manual;
+            return;
         }
+        let was_manual = self.update_check.take().is_some_and(|check| check.manual);
+        let manual = manual || was_manual;
+        self.update_check = Some(UpdateCheck { pending: start(required), manual, require_hybrid_tls: required });
     }
 
     /// Take the result of a finished update check.
     fn poll_update_check(&mut self, ctx: &egui::Context) {
-        let Some((pending, manual)) = &self.update_check else { return };
-        let Some(outcome) = pending.lock().take() else { return };
-        let manual = *manual;
+        self.poll_update_check_with(ctx, |required| crate::update::spawn(ctx.clone(), required));
+    }
+
+    fn poll_update_check_with(&mut self, ctx: &egui::Context, start: impl FnOnce(bool) -> crate::update::Pending) {
+        let Some(check) = &self.update_check else { return };
+        let manual = check.manual;
+        if check.require_hybrid_tls != self.settings.require_hybrid_tls {
+            // A previous check can still finish, but its result is no longer applicable.
+            self.update_check = None;
+            if manual || self.settings.check_for_updates {
+                self.request_update_check(manual, start);
+            }
+            return;
+        }
+        let Some(outcome) = check.pending.result.lock().take() else { return };
         self.update_check = None;
         let current = env!("CARGO_PKG_VERSION");
         match outcome {
@@ -403,7 +429,7 @@ impl RustXtermApp {
         let (Some(version), Some(method)) = (self.offered_update(), self.update_method.clone()) else { return };
         let running = self.update_job.as_ref().is_some_and(|job| !matches!(*job.stage.lock(), crate::update::Stage::Failed(_)));
         if !running {
-            self.update_job = Some(crate::update::start(ctx.clone(), version, method));
+            self.update_job = Some(crate::update::start(ctx.clone(), version, method, self.settings.require_hybrid_tls));
         }
     }
 
@@ -956,8 +982,7 @@ impl RustXtermApp {
                     ctx.request_repaint_after(wait);
                 }
                 // OSC 52 clipboard writes from remote programs.
-                let clip = t.terminal.events.lock().clipboard.take();
-                if let Some(text) = clip {
+                if let Some(text) = t.terminal.take_clipboard_write() {
                     self.clipboard.set(&text);
                 }
             }
@@ -981,6 +1006,11 @@ impl RustXtermApp {
             let pending = tab.term()?.status.lock().question.take()?;
             Some((tab.id, pending))
         });
+        let asked = asked.or_else(|| self.tabs.iter().find_map(|tab| {
+            let t = tab.term()?;
+            let pending = t.terminal.take_clipboard_question(|| t.session.display_name())?;
+            Some((tab.id, pending))
+        }));
         let Some((tab_id, pending)) = asked else { return };
         if pending.abandoned() {
             return;

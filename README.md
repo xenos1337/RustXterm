@@ -87,6 +87,38 @@ Where RustXterm can't write to its own folder, the Home tab links to the release
 instead. **Help ▸ Check for updates** checks right away, and **Settings ▸ General** turns
 off the automatic install (the Home tab then asks first) or the daily check.
 
+### Post-quantum SSH
+
+In **Settings → SSH → Post-quantum SSH**, choose a policy for new SSH and SFTP
+connections. Reconnect existing tabs to apply it. Hover over the tab to see
+the negotiated key exchange, host signature and ciphers for each hop.
+
+| Policy | Connection requirements |
+|---|---|
+| Prefer hybrid (default) | Try hybrid ML-KEM or sntrup exchanges first. Classical servers can still connect. |
+| Require hybrid | Every SSH hop must negotiate a hybrid exchange and ChaCha20-Poly1305 or AES-256-GCM. Legacy DSA and SHA-1 host signatures are excluded. |
+| Hybrid + ML-DSA | Also require a composite ML-DSA-44 with Ed25519 or ML-DSA-87 with P-384 server key. Both the jump host and destination must support this. |
+
+The two required modes refuse incompatible connections. Check the host
+fingerprint using a trusted channel, especially on first use. These settings
+do not change your login key or password, replace host trust checks, protect
+traffic beyond an SSH tunnel, or apply to TLS, Telnet or plain FTP.
+
+### Post-quantum TLS
+
+FTPS, S3 over HTTPS and the built-in update client offer X25519MLKEM768
+first. Classical TLS remains available for compatibility. To disable fallback,
+enable **Settings → General → Require hybrid TLS for FTPS, S3 and updates**.
+New connections then require TLS 1.3, X25519MLKEM768 and either AES-256-GCM
+or ChaCha20-Poly1305. Plain FTP and S3 over HTTP are blocked. Reconnect open
+sessions to apply the policy. Updates may fail if a download host or an
+intermediary cannot negotiate this group.
+
+Hybrid exchange protects session key establishment. Certificate signatures
+still use the existing verifier. Only accept a certificate exception after
+verifying it independently. This setting does not protect Telnet or connections
+opened by external applications, such as a browser.
+
 ## Your data
 
 Settings, sessions and known hosts are kept in:

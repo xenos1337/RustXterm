@@ -7,7 +7,6 @@
 use anyhow::{anyhow, bail};
 use parking_lot::Mutex;
 use rustls::ClientConfig;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
@@ -21,8 +20,14 @@ use crate::session::FtpSecurity;
 
 pub type FtpStream = AsyncRustlsFtpStream;
 
-/// Most connections opened to one server.
-const MAX_CONNECTIONS: usize = 3;
+/// Limit per filesystem. Grow on demand and honor a smaller server limit.
+const MAX_CONNECTIONS: usize = 16;
+/// Keep at most the original two additional logins in flight.
+const MAX_OPENING: usize = 2;
+/// Keep the original three logins between transfers. Consecutive batches
+/// can immediately reuse recently returned connections.
+const MAX_IDLE: usize = 3;
+const IDLE_GRACE: Duration = Duration::from_secs(3);
 /// Idle connections older than this are checked with NOOP before reuse.
 const IDLE_CHECK: Duration = Duration::from_secs(15);
 /// Most symlinks probed per listing to find out whether they point to folders.
@@ -122,23 +127,86 @@ pub async fn setup(ftp: &mut FtpStream) -> bool {
     has("MLST")
 }
 
-/// Count one more connection if fewer than `max` are open.
-fn reserve_slot(live: &AtomicUsize, max: usize) -> bool {
-    let mut n = live.load(Ordering::SeqCst);
-    while n < max {
-        match live.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(now) => n = now,
-        }
-    }
-    false
+struct Pool {
+    state: Arc<Mutex<PoolState>>,
+    returned: tokio::sync::Notify,
 }
 
-struct Pool {
-    idle: Mutex<Vec<(FtpStream, Instant)>>,
-    live: AtomicUsize,
-    max: AtomicUsize,
-    returned: tokio::sync::Notify,
+struct PoolState {
+    idle: Vec<(FtpStream, Instant)>,
+    live: usize,
+    opening: usize,
+    max: usize,
+    timer: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PoolState {
+    fn has_idle_surplus(&self) -> bool {
+        self.live > MAX_IDLE && !self.idle.is_empty()
+    }
+}
+
+impl Drop for PoolState {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.abort();
+        }
+    }
+}
+
+impl Pool {
+    // One timer per pool. A long transfer on one socket must not keep
+    // other logins alive. The timer never holds the pool across a wait.
+    fn trim_when_idle(&self, state: &mut PoolState) {
+        if !state.has_idle_surplus() || state.timer.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.state);
+        let mut deadline = state.idle[0].1 + IDLE_GRACE;
+        state.timer = Some(crate::util::runtime().spawn(async move {
+            loop {
+                tokio::time::sleep_until(deadline.into()).await;
+                let Some(pool) = weak.upgrade() else { return };
+                let mut state = pool.lock();
+                while state.has_idle_surplus() {
+                    // Returns append to the end and checkouts pop from it.
+                    deadline = state.idle[0].1 + IDLE_GRACE;
+                    if Instant::now() < deadline {
+                        break;
+                    }
+                    state.idle.remove(0);
+                    state.live -= 1;
+                }
+                if !state.has_idle_surplus() {
+                    state.timer = None;
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// An empty lease owns one opening slot until login succeeds or the
+    /// caller drops the future. No lock is held during network operations.
+    async fn reserve(&self) -> Lease<'_> {
+        loop {
+            let returned = self.returned.notified();
+            tokio::pin!(returned);
+            // Register before checking availability so simultaneous returns
+            // can wake distinct waiters even before they reach the await.
+            returned.as_mut().enable();
+            {
+                let mut state = self.state.lock();
+                if let Some((ftp, at)) = state.idle.pop() {
+                    return Lease { pool: self, ftp: Some(ftp), broken: at.elapsed() > IDLE_CHECK };
+                }
+                if state.opening < MAX_OPENING && state.live + state.opening < state.max {
+                    state.opening += 1;
+                    return Lease { pool: self, ftp: None, broken: false };
+                }
+            }
+            returned.await;
+        }
+    }
 }
 
 pub struct FtpFs {
@@ -159,6 +227,20 @@ impl Lease<'_> {
         self.ftp.as_mut().expect("leased connection")
     }
 
+    /// Publish an authenticated connection before freeing its opening slot.
+    fn connected(&mut self, ftp: FtpStream) {
+        let mut state = self.pool.state.lock();
+        self.ftp = Some(ftp);
+        state.opening -= 1;
+        state.live += 1;
+        // Another login may have succeeded alongside a refusal.
+        state.max = state.max.max(state.live);
+        // Earlier leases may all have returned while this login was pending.
+        self.pool.trim_when_idle(&mut state);
+        drop(state);
+        self.pool.returned.notify_one();
+    }
+
     /// Record the outcome of a command and convert its error.
     fn check<T>(&mut self, r: Result<T, FtpError>) -> anyhow::Result<T> {
         r.map_err(|e| {
@@ -172,14 +254,15 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        if let Some(ftp) = self.ftp.take() {
-            if self.broken {
-                self.pool.live.fetch_sub(1, Ordering::SeqCst);
-            } else {
-                self.pool.idle.lock().push((ftp, Instant::now()));
-            }
-            self.pool.returned.notify_one();
+        let mut state = self.pool.state.lock();
+        match self.ftp.take() {
+            None => state.opening -= 1,
+            Some(_) if self.broken => state.live -= 1,
+            Some(ftp) => state.idle.push((ftp, Instant::now())),
         }
+        self.pool.trim_when_idle(&mut state);
+        drop(state);
+        self.pool.returned.notify_one();
     }
 }
 
@@ -190,9 +273,13 @@ impl FtpFs {
             cfg,
             mlsd,
             pool: Pool {
-                idle: Mutex::new(vec![(first, Instant::now())]),
-                live: AtomicUsize::new(1),
-                max: AtomicUsize::new(MAX_CONNECTIONS),
+                state: Arc::new(Mutex::new(PoolState {
+                    idle: vec![(first, Instant::now())],
+                    live: 1,
+                    opening: 0,
+                    max: MAX_CONNECTIONS,
+                    timer: None,
+                })),
                 returned: tokio::sync::Notify::new(),
             },
         }
@@ -208,43 +295,41 @@ impl FtpFs {
     }
 
     async fn lease(&self) -> anyhow::Result<Lease<'_>> {
+        let mut refusal = None;
         loop {
-            let idle = self.pool.idle.lock().pop();
-            if let Some((mut ftp, at)) = idle {
-                if at.elapsed() > IDLE_CHECK && ftp.noop().await.is_err() {
-                    // Timed out by the server: drop it and try again.
-                    self.pool.live.fetch_sub(1, Ordering::SeqCst);
-                    continue;
+            let mut lease = self.pool.reserve().await;
+            if lease.ftp.is_none() {
+                // A fresh opening slot means the other replacement also
+                // failed or was cancelled. Never start a retry loop here.
+                if let Some(e) = refusal {
+                    return Err(e);
                 }
-                return Ok(Lease {
-                    pool: &self.pool,
-                    ftp: Some(ftp),
-                    broken: false,
-                });
-            }
-            let max = self.pool.max.load(Ordering::SeqCst);
-            let reserved = reserve_slot(&self.pool.live, max);
-            if reserved {
                 match self.connect_more().await {
-                    Ok(ftp) => {
-                        return Ok(Lease {
-                            pool: &self.pool,
-                            ftp: Some(ftp),
-                            broken: false,
-                        });
-                    }
+                    Ok(ftp) => lease.connected(ftp),
                     Err(e) => {
-                        let live = self.pool.live.fetch_sub(1, Ordering::SeqCst) - 1;
-                        if live == 0 {
-                            return Err(e);
+                        let mut state = self.pool.state.lock();
+                        if state.live == 0 {
+                            if state.opening == 1 {
+                                return Err(e);
+                            }
+                            // The last old session expired, but another login
+                            // is still in flight. Wait for it to be returned.
+                            refusal = Some(e);
                         }
-                        // Probably a per-user connection limit: share the open ones.
-                        self.pool.max.store(live, Ordering::SeqCst);
+                        // Probably a per-user limit. Share the working sessions.
+                        state.max = state.live.max(1);
                         continue;
                     }
                 }
+            } else if lease.broken {
+                // A stale connection stays marked broken until NOOP succeeds,
+                // including when the caller cancels during the check.
+                if lease.ftp().noop().await.is_err() {
+                    continue;
+                }
+                lease.broken = false;
             }
-            self.pool.returned.notified().await;
+            return Ok(lease);
         }
     }
 

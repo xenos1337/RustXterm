@@ -34,7 +34,14 @@ impl SftpFs {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
         R: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let sftp = SftpSession::new(stream).await.map_err(|e| anyhow!("SFTP: {e}"))?;
+        // Bound each file's pipeline to 6 MiB in either direction at the
+        // default packet sizes. Keep 32 KiB writes for older servers.
+        let config = russh_sftp::client::Config {
+            max_concurrent_reads: 24,
+            max_concurrent_writes: 192,
+            ..Default::default()
+        };
+        let sftp = SftpSession::new_with_config(stream, config).await.map_err(|e| anyhow!("SFTP: {e}"))?;
         let home = sftp.canonicalize(".").await.unwrap_or_else(|_| "/".to_owned());
         let raw = match raw_stream {
             Some(s) => {

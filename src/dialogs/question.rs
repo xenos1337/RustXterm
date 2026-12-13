@@ -124,6 +124,24 @@ fn content(question: &Question) -> Content {
             main_is_danger: false,
             backdrop: modal::Backdrop::Ignored,
         },
+        Question::RemoteClipboard { session, bytes } => Content {
+            title: "Allow clipboard writes?",
+            tone: theme::WARN(),
+            badge: Badge::Warning,
+            paragraphs: vec![
+                "A program in this terminal wants to replace the contents of your clipboard.".into(),
+                "Your choice applies to all clipboard writes until this session ends.".into(),
+            ],
+            details: vec![("Session", session.clone()), ("Text size", format!("{bytes} bytes"))],
+            buttons: vec![
+                ("Block", Answer::Decline, "Ignore clipboard writes for this session"),
+                ("Allow for session", Answer::Once, "Allow this and future writes for this session"),
+            ],
+            default: Answer::Decline,
+            main: Answer::Once,
+            main_is_danger: false,
+            backdrop: modal::Backdrop::Cancels,
+        },
         Question::SaveSecret { what, target } => Content {
             title: if what == "password" { "Save password?" } else { "Save secret?" },
             tone: theme::ACCENT(),
