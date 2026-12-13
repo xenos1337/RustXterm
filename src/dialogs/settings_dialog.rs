@@ -5,7 +5,9 @@ use egui::{pos2, vec2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 
 use super::modal;
 use super::widgets;
-use crate::config::{CursorStyleSetting, DefaultShell, HighlightRules, HostKeyPolicy, Palette, PasswordPolicy, Settings};
+use crate::config::{
+    CursorStyleSetting, DefaultShell, HighlightRules, HostKeyPolicy, Palette, PasswordPolicy, RemoteClipboard, Settings,
+};
 use crate::fonts;
 use crate::icons::Icon;
 use crate::ui_kit::{self, ComboBox, NumberInput, Slider};
@@ -453,6 +455,16 @@ impl SettingsDialog {
                 ui_kit::switch(ui, &mut s.copy_on_select, "Copy selected text to the clipboard automatically");
                 ui_kit::switch(ui, &mut s.right_click_paste, "Paste with right-click (Ctrl+right-click opens the menu)");
                 ui_kit::switch(ui, &mut s.warn_multiline_paste, "Warn before pasting multiple lines");
+            });
+            ui.end_row();
+
+            ui.label("Remote clipboard");
+            ui.vertical(|ui| {
+                ui_kit::segmented(
+                    ui, "remote-clipboard", &mut s.remote_clipboard,
+                    &[(RemoteClipboard::Allow, "Allow"), (RemoteClipboard::Ask, "Ask"), (RemoteClipboard::Block, "Block")],
+                );
+                hint(ui, "Ask prompts once per session for OSC 52 writes. Reads are always blocked.");
             });
             ui.end_row();
 

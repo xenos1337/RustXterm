@@ -2,6 +2,7 @@
 //! [`Feeder`] backends write output into, and the egui widget in [`view`].
 
 pub mod boxdraw;
+mod clipboard;
 pub mod find;
 pub mod highlight;
 // Probes of Windows shells behind ConPTY.
@@ -20,7 +21,7 @@ pub mod view;
 
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::{Config as TermConfig, Term};
+use alacritty_terminal::term::{Config as TermConfig, Osc52, Term};
 use alacritty_terminal::vte::ansi::{
     ClearMode, CursorShape, CursorStyle, Handler, Processor, Rgb, StdSyncHandler,
 };
@@ -31,7 +32,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::config::{CursorStyleSetting, HighlightRules, Palette, Settings};
+use self::clipboard::Clipboard;
+use crate::config::{CursorStyleSetting, HighlightRules, Palette, RemoteClipboard, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TermSize {
@@ -73,7 +75,8 @@ pub struct TermEvents {
     pub bell_at: Option<Instant>,
     /// Last time the bell sound played (a burst of BELs beeps once).
     beeped_at: Option<Instant>,
-    pub clipboard: Option<String>,
+    clipboard_policy: RemoteClipboard,
+    clipboard: Clipboard,
 }
 
 /// Settings used off the UI thread (the listener) or by the copy helpers.
@@ -127,7 +130,7 @@ impl EventListener for Listener {
             TermEvent::PtyWrite(text) => self.reply(text),
             TermEvent::Title(title) => self.events.lock().title = Some(title),
             TermEvent::ResetTitle => self.events.lock().title = None,
-            TermEvent::ClipboardStore(_, text) => self.events.lock().clipboard = Some(text),
+            TermEvent::ClipboardStore(_, text) => self.events.lock().clipboard.store(text),
             TermEvent::Bell => {
                 let now = Instant::now();
                 let mut events = self.events.lock();
@@ -183,6 +186,7 @@ impl TermCore {
 /// Cloneable handle used by backends to push output into the terminal.
 #[derive(Clone)]
 pub struct Feeder {
+    events: Arc<Mutex<TermEvents>>,
     core: Arc<Mutex<TermCore>>,
     ctx: egui::Context,
     activity: Arc<AtomicBool>,
@@ -195,9 +199,14 @@ pub struct Feeder {
 impl Feeder {
     /// Advance the emulator, flushing expired synchronized updates so they
     /// time out even when the tab is not being rendered.
-    fn advance(&self, bytes: &[u8]) {
+    fn advance(&self, bytes: &[u8]) -> bool {
         let wait = {
             let mut core = self.core.lock();
+            // Check under the same lock as new_gate so an old backend cannot
+            // finish an escape sequence in the next session.
+            if !self.gate.load(Ordering::Relaxed) {
+                return false;
+            }
             core.check_sync_timeout();
             core.advance(bytes);
             core.check_sync_timeout()
@@ -207,13 +216,13 @@ impl Feeder {
         if let Some(wait) = wait {
             self.ctx.request_repaint_after(wait);
         }
+        true
     }
 
     pub fn feed(&self, bytes: &[u8]) {
-        if bytes.is_empty() || !self.gate.load(Ordering::Relaxed) {
+        if bytes.is_empty() || !self.gate.load(Ordering::Relaxed) || !self.advance(bytes) {
             return;
         }
-        self.advance(bytes);
         if let Some(file) = self.log.lock().as_mut() {
             let _ = file.write_all(bytes);
         }
@@ -271,6 +280,7 @@ fn term_config(settings: &Settings) -> TermConfig {
     };
     TermConfig {
         scrolling_history: settings.scrollback_lines,
+        osc52: if settings.remote_clipboard == RemoteClipboard::Block { Osc52::Disabled } else { Osc52::OnlyCopy },
         default_cursor_style: CursorStyle {
             shape,
             blinking: settings.cursor_blink,
@@ -284,7 +294,11 @@ impl Terminal {
     pub fn new(ctx: &egui::Context, settings: &Settings) -> Self {
         let size = TermSize { cols: 80, rows: 24 };
         let backend = Arc::new(Mutex::new(None));
-        let events = Arc::new(Mutex::new(TermEvents::default()));
+        let events = Arc::new(Mutex::new(TermEvents {
+            clipboard_policy: settings.remote_clipboard,
+            clipboard: settings.remote_clipboard.into(),
+            ..Default::default()
+        }));
         let palette = Arc::new(Mutex::new(settings.palette.clone()));
         let window_size = Arc::new(Mutex::new(WindowSize {
             num_lines: 24,
@@ -330,6 +344,7 @@ impl Terminal {
 
     pub fn feeder(&self) -> Feeder {
         Feeder {
+            events: self.events.clone(),
             core: self.core.clone(),
             ctx: self.ctx.clone(),
             activity: self.activity.clone(),
@@ -363,12 +378,24 @@ impl Terminal {
 
     /// Invalidate all feeders handed out so far (used when restarting a session).
     pub fn new_gate(&self) {
+        let mut core = self.core.lock();
         let mut gate = self.gate.lock();
         gate.store(false, Ordering::Relaxed);
+        // Keep synchronized output, but discard unfinished escape sequences.
+        let TermCore { parser, term } = &mut *core;
+        if parser.sync_bytes_count() > 0 {
+            parser.stop_sync(term);
+        }
+        *parser = Processor::<StdSyncHandler>::new();
+        let mut events = self.events.lock();
+        events.clipboard = events.clipboard_policy.into();
         *gate = Arc::new(AtomicBool::new(true));
     }
 
     pub fn set_backend(&self, tx: Option<UnboundedSender<BackendCmd>>) {
+        if tx.is_none() {
+            self.events.lock().clipboard = Clipboard::Disconnected;
+        }
         *self.backend.lock() = tx;
     }
 
@@ -401,10 +428,7 @@ impl Terminal {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let file = crate::util::private_append(path, false)?;
         *self.log.lock() = Some(file);
         Ok(())
     }
@@ -468,7 +492,15 @@ impl Terminal {
     pub fn apply_settings(&self, settings: &Settings) {
         self.apply_colors(settings);
         self.options.apply(settings);
-        self.core.lock().term.set_options(term_config(settings));
+        let mut core = self.core.lock();
+        core.term.set_options(term_config(settings));
+        let mut events = self.events.lock();
+        if events.clipboard_policy != settings.remote_clipboard {
+            events.clipboard_policy = settings.remote_clipboard;
+            if !matches!(events.clipboard, Clipboard::Disconnected) {
+                events.clipboard = settings.remote_clipboard.into();
+            }
+        }
     }
 
     /// The selected text as copied (trailing whitespace trimmed if set).

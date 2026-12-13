@@ -357,6 +357,7 @@ impl RustXtermApp {
                 match crate::dialogs::question::show(ctx, key, &pending.question) {
                     Some(answer) => {
                         pending.answer(answer);
+                        ctx.request_repaint();
                         true
                     }
                     None => false,

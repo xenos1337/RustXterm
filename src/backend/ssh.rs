@@ -224,26 +224,48 @@ fn known_hosts_file() -> PathBuf {
     data_dir().join("known_hosts")
 }
 
-/// Remove entries for `host:port` with the given key algorithm from a known_hosts file.
-fn forget_host(path: &Path, host: &str, port: u16, algorithm: &str) {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return;
-    };
-    let label = host_label(host, port);
-    let kept: Vec<&str> = text
-        .lines()
-        .filter(|line| {
-            let mut fields = line.split_whitespace();
-            let hosts = fields.next().unwrap_or("");
-            let algo = fields.next().unwrap_or("");
-            !(hosts.split(',').any(|h| h == label) && algo == algorithm)
-        })
-        .collect();
-    let mut out = kept.join("\n");
-    if !out.is_empty() {
+/// Append one OpenSSH entry through the handle whose permissions we checked.
+/// A changed key replaces the old one in a single atomic write.
+fn save_host_key(path: &Path, label: &str, algorithm: &str, key: &str, replace: bool) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let mut file = crate::util::private_append(path, true)?;
+    if !replace {
+        // A file edited by hand may lack a final newline.
+        let mut last = *b"\n";
+        if file.metadata()?.len() > 0 {
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+        }
+        let separator = if last[0] == b'\n' { "" } else { "\n" };
+        return file.write_all(format!("{separator}{label} {key}\n").as_bytes());
+    }
+
+    let mut text = String::new();
+    file.rewind()?;
+    file.read_to_string(&mut text)?;
+    drop(file); // Close the destination before replacing it on Windows.
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        let mut fields = line.split_whitespace();
+        let hosts = fields.next().unwrap_or("");
+        let algo = fields.next().unwrap_or("");
+        if algo != algorithm || !hosts.split(',').any(|h| h == label) {
+            out.push_str(line);
+            continue;
+        }
+        // Only the confirmed label changes trust. Keep the other aliases
+        // with their original key, spacing and comment.
+        let aliases = hosts.split(',').filter(|h| *h != label).collect::<Vec<_>>().join(",");
+        if !aliases.is_empty() {
+            out.push_str(&line.replacen(hosts, &aliases, 1));
+        }
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    let _ = crate::util::write_atomic(path, out.as_bytes());
+    out.push_str(&format!("{label} {key}\n"));
+    crate::util::write_atomic(path, out.as_bytes())
 }
 
 enum HostCheck {
@@ -290,11 +312,11 @@ static KNOWN_HOSTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// that key type are removed first (changed or unreadable keys); a new host is appended.
 fn remember_host_key(host: &str, port: u16, key: &PublicKey, prompter: &Prompter, replace: bool) {
     let _guard = KNOWN_HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let path = known_hosts_file();
-    if replace {
-        forget_host(&path, host, port, key.algorithm().as_str());
-    }
-    if let Err(e) = keys::known_hosts::learn_known_hosts_path(host, port, key, &path) {
+    let label = host_label(host, port);
+    let result = key.to_openssh().map_err(std::io::Error::other).and_then(|entry| {
+        save_host_key(&known_hosts_file(), &label, key.algorithm().as_str(), &entry, replace)
+    });
+    if let Err(e) = result {
         prompter.print(&format!("\x1b[33mCould not save the host key: {e}\x1b[0m\r\n"));
     }
 }
@@ -1748,12 +1770,13 @@ mod tests {
             "a.example ssh-ed25519 AAAA1\n[a.example]:2222 ssh-ed25519 AAAA2\na.example ssh-rsa AAAA3\nb.example ssh-ed25519 AAAA4\n",
         )
         .unwrap();
-        forget_host(&path, "a.example", 22, "ssh-ed25519");
+        save_host_key(&path, "a.example", "ssh-ed25519", "ssh-ed25519 AAAA5", true).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("AAAA1"));
         assert!(text.contains("AAAA2"));
         assert!(text.contains("AAAA3"));
         assert!(text.contains("AAAA4"));
+        assert!(text.contains("a.example ssh-ed25519 AAAA5"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

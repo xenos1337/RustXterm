@@ -4828,6 +4828,7 @@ dependencies = [
  "ring",
  "russh",
  "russh-sftp",
+ "rustix 1.1.6",
  "rustls",
  "rustls-platform-verifier",
  "security-framework",

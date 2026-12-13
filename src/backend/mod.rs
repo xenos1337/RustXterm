@@ -42,6 +42,8 @@ pub enum Question {
     UntrustedCertificate { host: String, error: String, fingerprint: String },
     /// Save a password / secret that just worked (password policy "Ask").
     SaveSecret { what: String, target: String },
+    /// A program in the terminal wants to write to the system clipboard.
+    RemoteClipboard { session: String, bytes: usize },
 }
 
 /// The user's answer to a [`Question`].
@@ -150,6 +152,7 @@ pub fn finish(feeder: &Feeder, status: &SharedStatus, reason: &str) {
         if matches!(s.state, ConnState::Disconnected(_)) {
             return;
         }
+        feeder.end_clipboard_session();
         s.state = ConnState::Disconnected(reason.to_owned());
         s.fs = None;
         s.fs_generation = next_generation();

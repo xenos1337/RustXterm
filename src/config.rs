@@ -277,6 +277,14 @@ pub enum CursorStyleSetting {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RemoteClipboard {
+    Allow,
+    #[default]
+    Ask,
+    Block,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PasswordPolicy {
     #[default]
     Ask,
@@ -388,6 +396,8 @@ pub struct Settings {
     pub copy_on_select: bool,
     pub right_click_paste: bool,
     pub warn_multiline_paste: bool,
+    /// Whether programs in the terminal may write to the system clipboard (OSC 52).
+    pub remote_clipboard: RemoteClipboard,
     pub backspace_sends_ctrl_h: bool,
     pub visual_bell: bool,
     pub term_type: String,
@@ -477,7 +487,7 @@ pub struct Settings {
 }
 
 /// Current settings format version (see [Settings::migrate]).
-pub const SETTINGS_VERSION: u32 = 3;
+pub const SETTINGS_VERSION: u32 = 4;
 
 pub const DEFAULT_UI_THEME: &str = "RustXterm Dark";
 pub const DEFAULT_ICON_PACK: &str = "outline";
@@ -505,6 +515,7 @@ impl Default for Settings {
             copy_on_select: true,
             right_click_paste: true,
             warn_multiline_paste: false,
+            remote_clipboard: RemoteClipboard::Ask,
             backspace_sends_ctrl_h: false,
             visual_bell: true,
             term_type: "xterm-256color".into(),
@@ -613,6 +624,10 @@ impl Settings {
         if self.version < 3 {
             // v3: themes. A terminal palette the user picked stays independent of the theme.
             self.terminal_follows_theme = self.palette == Palette::default();
+        }
+        if self.version < 4 {
+            // v4: ask before accepting the first clipboard write in each session.
+            self.remote_clipboard = RemoteClipboard::Ask;
         }
         self.version = SETTINGS_VERSION;
     }

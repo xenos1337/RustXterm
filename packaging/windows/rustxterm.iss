@@ -59,3 +59,66 @@ function Relaunch: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
+
+// Exec with ewWaitUntilTerminated has no deadline. Keep the child handle
+// to enforce the same ten-second limit as the portable updater.
+type
+  TUpdateStartup = record
+    Size: LongWord;
+    Reserved, Desktop, Title: THandle;
+    X, Y, XSize, YSize, XChars, YChars, Fill, Flags: LongWord;
+    Show, ReservedSize: Word;
+    ReservedData, StdIn, StdOut, StdErr: THandle;
+  end;
+  TUpdateProcess = record
+    ProcessHandle, ThreadHandle: THandle;
+    ProcessId, ThreadId: LongWord;
+  end;
+
+function StartCheck(Application, CommandLine: String; ProcessAttrs, ThreadAttrs: THandle;
+  Inherit: Boolean; Flags: LongWord; Env, Dir: THandle; var Info: TUpdateStartup;
+  var Child: TUpdateProcess): Boolean;
+  external 'CreateProcessW@kernel32.dll stdcall';
+function WaitCheck(Handle: THandle; Timeout: LongWord): LongWord;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function ExitCheck(Handle: THandle; var Code: LongWord): Boolean;
+  external 'GetExitCodeProcess@kernel32.dll stdcall';
+function StopCheck(Handle: THandle; Code: LongWord): Boolean;
+  external 'TerminateProcess@kernel32.dll stdcall';
+function CloseCheck(Handle: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function CheckUpdate(Exe: String): Boolean;
+var
+  Info: TUpdateStartup;
+  Child: TUpdateProcess;
+  Code: LongWord;
+begin
+  Result := False;
+  Info.Size := SizeOf(Info);
+  if not StartCheck(Exe, '"' + Exe + '" --check-update {#AppVersion}',
+    0, 0, False, 0, 0, 0, Info, Child) then Exit;
+  CloseCheck(Child.ThreadHandle);
+  try
+    if WaitCheck(Child.ProcessHandle, 10000) = 0 then
+      Result := ExitCheck(Child.ProcessHandle, Code) and (Code = 73)
+    else
+      StopCheck(Child.ProcessHandle, 1);
+  finally
+    CloseCheck(Child.ProcessHandle);
+  end;
+end;
+
+// Require the requested release, installer and embedded binary to agree.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  if WizardSilent or (ExpandConstant('{param:UPDATE|0}') = '1') then
+  begin
+    ExtractTemporaryFile('rustxterm.exe');
+    if ((ExpandConstant('{param:UPDATE|0}') = '1') and
+        (ExpandConstant('{param:EXPECTED|}') <> '{#AppVersion}')) or
+       not CheckUpdate(ExpandConstant('{tmp}\rustxterm.exe')) then
+      Result := 'The staged RustXterm update failed its self-check.';
+  end;
+end;
