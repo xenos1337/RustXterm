@@ -86,6 +86,9 @@ pub async fn ask(status: &SharedStatus, feeder: &Feeder, question: Question) -> 
 /// State shared between a backend task and the UI.
 pub struct SessionStatus {
     pub state: ConnState,
+    /// Negotiated algorithms from the SSH client, independent of terminal output.
+    pub ssh_gateway: Option<String>,
+    pub ssh_destination: Option<String>,
     /// Filesystem for the file browser (SFTP of an SSH session, FTP, S3, local).
     pub fs: Option<Arc<dyn RemoteFs>>,
     pub fs_home: String,
@@ -124,6 +127,8 @@ impl Default for SessionStatus {
     fn default() -> Self {
         SessionStatus {
             state: ConnState::Connecting,
+            ssh_gateway: None,
+            ssh_destination: None,
             fs: None,
             fs_home: String::new(),
             fs_generation: next_generation(),
@@ -154,6 +159,8 @@ pub fn finish(feeder: &Feeder, status: &SharedStatus, reason: &str) {
         }
         feeder.end_clipboard_session();
         s.state = ConnState::Disconnected(reason.to_owned());
+        s.ssh_gateway = None;
+        s.ssh_destination = None;
         s.fs = None;
         s.fs_generation = next_generation();
         s.monitor = None;

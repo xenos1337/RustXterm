@@ -19,6 +19,7 @@ use crate::terminal::{BackendCmd, Feeder};
 pub struct FtpOptions {
     pub params: FtpParams,
     pub password_policy: PasswordPolicy,
+    pub require_hybrid_tls: bool,
     pub connect_timeout_secs: u64,
 }
 
@@ -27,6 +28,7 @@ impl FtpOptions {
         FtpOptions {
             params: params.clone(),
             password_policy: settings.password_policy,
+            require_hybrid_tls: settings.require_hybrid_tls,
             connect_timeout_secs: settings.ssh_connect_timeout_secs,
         }
     }
@@ -62,9 +64,10 @@ async fn run(opts: FtpOptions, mut p: LinePrompter, status: SharedStatus) -> any
     p.print(&format!("\x1b[2mConnecting to {scheme}://{host}:{port} ...\x1b[0m\r\n"));
 
     let (tls_config, verifier) = match params.security {
+        FtpSecurity::None if opts.require_hybrid_tls => bail!("This policy requires hybrid TLS. Select FTPS for this session."),
         FtpSecurity::None => (None, None),
         _ => {
-            let (c, v) = tls::client_config(&host, port)?;
+            let (c, v) = tls::client_config(&host, port, opts.require_hybrid_tls)?;
             (Some(c), Some(v))
         }
     };
