@@ -678,6 +678,9 @@ fn weak_algorithms(names: &russh::Names) -> Vec<String> {
 fn client_config(opts: &SshOptions) -> Arc<client::Config> {
     let preferred = compatible_preferences(opts.params.compression);
     Arc::new(client::Config {
+        // russh replenishes channel credit below half the receive window.
+        // Leave a round trip of data in flight while the adjustment travels.
+        window_size: 8 * 1024 * 1024,
         keepalive_interval: (opts.keepalive_secs > 0).then(|| Duration::from_secs(opts.keepalive_secs)),
         keepalive_max: 3,
         preferred,

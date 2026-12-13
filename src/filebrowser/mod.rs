@@ -1,6 +1,7 @@
 //! Graphical file browser (MobaXterm's "Sftp" side panel and the file-browser
 //! tabs) over any [`RemoteFs`]: SFTP, FTP/FTPS, S3-compatible storage and local folders.
 
+mod folder;
 mod transfer;
 mod ui;
 
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::fs::{self, Entry, Progress, RemoteFs};
 use crate::util::{open_with_default_app, runtime};
-use transfer::{download_to, local_component, local_path_for, skipped_note, upload_from, walk_local, walk_remote};
+use transfer::{download_to, local_component, skipped_note, upload_from};
 
 enum Event {
     /// Result of the navigation numbered `seq`.
@@ -42,7 +43,7 @@ struct Transfer {
 impl Transfer {
     fn complete(&self, error: Option<String>) {
         *self.error.lock() = error;
-        self.finished.store(true, Ordering::Relaxed);
+        self.finished.store(true, Ordering::Release);
     }
 
     /// How long a finished transfer stays listed before it fades out.
@@ -325,32 +326,13 @@ impl FileBrowser {
             let dest = dest.clone();
             self.spawn(ctx, move |fs, tx| async move {
                 let result: anyhow::Result<usize> = async {
-                    let mut skipped = 0;
                     if entry.is_dir {
-                        let (files, dirs) = walk_remote(&*fs, &remote).await?;
-                        let total = files.iter().filter(|f| !f.dir_link).map(|f| f.size).sum();
-                        t.total.store(total, Ordering::Relaxed);
-                        let base = fs::parent(&remote);
-                        for d in &dirs {
-                            tokio::fs::create_dir_all(local_path_for(&dest, &base, d)?).await?;
-                        }
-                        for f in &files {
-                            if f.dir_link {
-                                skipped += 1;
-                                continue;
-                            }
-                            let local = local_path_for(&dest, &base, &f.path)?;
-                            match download_to(&*fs, &f.path, &local, &t.progress).await {
-                                // Dangling symlink.
-                                Err(e) if f.is_link && fs::is_not_found(&e) => skipped += 1,
-                                r => r?,
-                            }
-                        }
+                        folder::download(&*fs, &remote, &dest, &t).await
                     } else {
                         let local = dest.join(local_component(&name)?);
                         download_to(&*fs, &remote, &local, &t.progress).await?;
+                        Ok(0)
                     }
-                    Ok(skipped)
                 }
                 .await;
                 match result {
@@ -380,28 +362,7 @@ impl FileBrowser {
             self.spawn(ctx, move |fs, tx| async move {
                 let result: anyhow::Result<usize> = async {
                     if path.is_dir() {
-                        let root = path.clone();
-                        let (files, dirs, skipped) = tokio::task::spawn_blocking(move || walk_local(&root)).await??;
-                        t.total.store(files.iter().map(|f| f.1).sum(), Ordering::Relaxed);
-                        let base = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                        let remote_of = |p: &std::path::Path| -> String {
-                            let rel = p.strip_prefix(&base).unwrap_or(p);
-                            let rel: Vec<String> = rel
-                                .components()
-                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                                .collect();
-                            fs::join(&remote_dir, &rel.join("/"))
-                        };
-                        for d in &dirs {
-                            let r = remote_of(d);
-                            if !fs.exists(&r).await.unwrap_or(false) {
-                                fs.mkdir(&r).await?;
-                            }
-                        }
-                        for (f, _) in &files {
-                            upload_from(&*fs, f, &remote_of(f), &t.progress).await?;
-                        }
-                        Ok(skipped)
+                        folder::upload(&*fs, &path, &remote_dir, &t).await
                     } else {
                         upload_from(&*fs, &path, &fs::join(&remote_dir, &name), &t.progress).await?;
                         Ok(0)
@@ -521,17 +482,7 @@ impl FileBrowser {
                 let result: anyhow::Result<()> = async {
                     fs.check_remove(&path)?;
                     if e.is_dir && !e.is_link {
-                        let (files, dirs) = walk_remote(&*fs, &path).await?;
-                        // Symlinks (including links to directories) are removed, not followed.
-                        for f in files {
-                            fs.remove_file(&f.path).await?;
-                        }
-                        // Deepest directories first.
-                        let mut dirs = dirs;
-                        dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
-                        for d in dirs {
-                            fs.remove_dir(&d).await?;
-                        }
+                        folder::remove(&*fs, &path).await?;
                     } else {
                         fs.remove_file(&path).await?;
                     }
