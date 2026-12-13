@@ -18,9 +18,12 @@ and [alacritty_terminal](https://github.com/alacritty/alacritty).
   bash, zsh, fish on macOS and Linux), plus RDP and VNC through the system's viewer.
 - **SSH:** keys (OpenSSH, PEM, PuTTY `.ppk`), agent, password and 2FA, jump hosts, local
   port forwarding, X11 forwarding, and older servers that only speak legacy algorithms.
-- **File browser:** opens next to every SSH session. Upload and download files and folders
-  (drag and drop from your file manager), rename, delete, edit remote files in your own
-  editor, and follow the terminal's current folder.
+- **File browser:** opens next to every SSH session. Drag files and folders in to upload,
+  or drag a selection out to Explorer, Finder or a Linux file manager to download a copy.
+  Rename and delete files, edit remote files in your own editor and follow the
+  terminal's current folder. Click an image icon or select an image and press
+  Space to preview it. Use ← and → to browse the visible images
+  in order, and Esc to close. Right-click and choose **Open / edit** for your editor.
 - **Terminal:** full xterm emulation, 24-bit color, find in scrollback, clickable links,
   smooth cursor and scrolling, keyword highlighting.
 - **Workflow:** saved sessions in folders, quick connect, split view, MultiExec (type into
@@ -137,6 +140,9 @@ encrypted for your user account: with DPAPI on Windows, and with a key in the ke
 - RDP and VNC open in an external viewer, not inside a tab.
 - Port forwarding is local (`-L`) only; there's no SOCKS or remote forwarding yet.
 - The server stats in the status bar need a Linux server.
+- On Linux, dragging out creates a temporary local copy. Some Wayland file managers
+  request it as soon as you hover. Wait for the copy cursor before releasing, or use
+  **Download** to save directly to a folder.
 - In a native Wayland session you can't drag files into the browser (use the upload
   button, or run `WAYLAND_DISPLAY= rustxterm`).
 

@@ -1,6 +1,6 @@
 [package]
 name = "rustxterm"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.96"
 authors = ["xenos"]
@@ -40,6 +40,8 @@ dirs = "7.0.0"
 eframe = "0.38.0"
 egui_extras = "0.38.0"
 futures-util = "0.3.34"
+# In-app image previews. Enable only the codecs the browser offers.
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico"] }
 parking_lot = "0.13.0"
 portable-pty = "0.9.0"
 quick-xml = "0.41.0"
@@ -80,21 +82,38 @@ serde = { version = "1.0.229", features = ["derive"] }
 serialport = { version = "4.10.1", default-features = false }
 skrifa = "0.49.0"
 suppaftp = { version = "13.1.0", default-features = false, features = ["tokio", "tokio-rustls-ring", "deprecated"] }
+tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "1.2.3"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 
 [target."cfg(windows)".dependencies]
+# Shell virtual files and the OLE drag source.
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem",
+    "Win32_System_Com_StructuredStorage", "Win32_System_DataExchange", "Win32_System_Memory",
+    "Win32_System_Ole", "Win32_System_SystemServices", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
+windows-core = "0.62.2"
 windows-sys = { version = "0.101.0", features = ["Win32_Security_Cryptography", "Win32_System_Diagnostics_Debug", "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse"] }
 
 # Saved passwords: the encryption key lives in the login keychain.
 [target."cfg(target_os = \"macos\")".dependencies]
 security-framework = "3.7.0"
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSApplication", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSEvent", "NSFilePromiseProvider", "NSImage", "NSPasteboard", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSGeometry", "NSOperation", "NSString", "NSURL"] }
 
 # Saved passwords: the encryption key lives in the Secret Service (GNOME Keyring, KWallet).
 [target."cfg(all(unix, not(target_os = \"macos\")))".dependencies]
 oo7 = "0.7.3"
+raw-window-handle = "0.6.2"
+url = "2.5.9"
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"] }
+x11rb = "0.13.2"
 
 [target.'cfg(unix)'.dependencies]
 # Open private app files without following a final symlink or blocking on a FIFO.

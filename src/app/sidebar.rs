@@ -121,11 +121,36 @@ pub(super) fn suggestion_pick(ui: &Ui, field: &egui::Response, pick_id: Id, len:
     pick
 }
 
+impl SidebarTab {
+    fn available(self, files_in_main: bool) -> bool {
+        self == Self::Sessions || !files_in_main
+    }
+}
+
 impl RustXtermApp {
-    /// The side panel. The rail is always visible; the panel next to it follows
-    /// `settings.show_sidebar` (clicking the active rail icon toggles it).
+    pub(super) fn sidebar_available(&self, tab: SidebarTab) -> bool {
+        tab.available(self.active_term().is_some_and(|t| t.sftp_only))
+    }
+
+    /// Suppress a duplicate Files panel without changing the saved visibility
+    /// or the panel to restore when returning to a terminal.
+    pub(super) fn sidebar_open(&self) -> bool {
+        self.settings.show_sidebar && self.sidebar_available(self.sidebar)
+    }
+
+    pub(super) fn toggle_sidebar(&mut self) {
+        if self.sidebar_open() {
+            self.settings.show_sidebar = false;
+            self.mark_settings_dirty();
+        } else {
+            let tab = if self.sidebar_available(self.sidebar) { self.sidebar } else { SidebarTab::Sessions };
+            self.show_sidebar_tab(tab);
+        }
+    }
+
+    /// The rail stays visible when the panel is closed.
     pub(super) fn sidebar(&mut self, ui: &mut Ui) {
-        let open = self.settings.show_sidebar;
+        let open = self.sidebar_open();
         let frame = Frame::new().fill(theme::BG_SURFACE());
         let panel = if open {
             egui::Panel::left("sidebar")
@@ -186,8 +211,8 @@ impl RustXtermApp {
         let ctx = ui.ctx().clone();
         let current = items.iter().position(|(tab, ..)| *tab == self.sidebar).unwrap_or(0);
         let y = motion::follow(&ctx, Id::unique("rail-indicator-y"), slot(current).center().y, motion::NORMAL);
-        let on = motion::toggle(&ctx, Id::unique("rail-indicator-on"), self.settings.show_sidebar, motion::NORMAL);
-        if on > 0.0 {
+        let on = motion::toggle(&ctx, Id::unique("rail-indicator-on"), self.sidebar_open(), motion::NORMAL);
+        if on > 0.0 && self.sidebar_available(self.sidebar) {
             let pill = Rect::from_center_size(pos2(rail.center().x, y), egui::Vec2::splat(RAIL_BUTTON));
             let painter = ui.painter();
             painter.rect_filled(pill, theme::RADIUS_CONTROL, theme::BG_ACTIVE().gamma_multiply(on));
@@ -195,6 +220,9 @@ impl RustXtermApp {
             painter.rect_filled(bar, 1.0, theme::ACCENT().gamma_multiply(on));
         }
         for (k, (tab, icon, tip)) in items.into_iter().enumerate() {
+            if !self.sidebar_available(tab) {
+                continue;
+            }
             let rect = slot(k);
             let active = self.settings.show_sidebar && self.sidebar == tab;
             let id = Id::unique(("sidebar-rail", k));
@@ -210,8 +238,7 @@ impl RustXtermApp {
             paint_icon(painter, icon, Rect::from_center_size(rect.center(), vec2(size, size)), color);
             if resp.on_hover_text(tip).clicked() {
                 if active {
-                    self.settings.show_sidebar = false;
-                    self.mark_settings_dirty();
+                    self.toggle_sidebar();
                 } else {
                     self.show_sidebar_tab(tab);
                 }
@@ -244,7 +271,7 @@ impl RustXtermApp {
                 let show_hidden = self.settings.sftp_show_hidden;
                 let active = self.active;
                 match self.tabs.get_mut(active).and_then(Tab::term_mut) {
-                    Some(t) if !t.sftp_only => {
+                    Some(t) => {
                         t.sftp.remote_monitoring_active = *t.status.lock().monitoring.borrow();
                         t.sftp.ui(ui, show_hidden, true);
                         if t.sftp.remote_monitoring_toggled {
@@ -252,10 +279,6 @@ impl RustXtermApp {
                             let on = !*s.monitoring.borrow();
                             s.monitoring.send_replace(on);
                         }
-                    }
-                    Some(_) => {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("This SFTP session is shown in the main area.").color(theme::TEXT_MUTED()));
                     }
                     None => SftpBrowser::default().ui(ui, show_hidden, true),
                 }
@@ -695,6 +718,20 @@ mod tests {
     const PLAIN: Modifiers = Modifiers::NONE;
     const CTRL: Modifiers = Modifiers::COMMAND;
     const SHIFT: Modifiers = Modifiers::SHIFT;
+
+    #[test]
+    fn files_sidebar_is_only_available_outside_file_browser_tabs() {
+        use crate::session::Presentation;
+
+        for kind in [SessionType::S3, SessionType::Sftp, SessionType::Ftp, SessionType::File] {
+            let files_in_main = kind.presentation() == Presentation::FileBrowser;
+            assert!(!SidebarTab::Sftp.available(files_in_main), "{kind:?}");
+            assert!(SidebarTab::Sessions.available(files_in_main), "{kind:?}");
+        }
+        let files_in_main = SessionType::Ssh.presentation() == Presentation::FileBrowser;
+        assert!(SidebarTab::Sftp.available(files_in_main));
+        assert!(SidebarTab::Sessions.available(files_in_main));
+    }
 
     #[test]
     fn clicks_build_a_multi_selection() {

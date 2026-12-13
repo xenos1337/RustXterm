@@ -1,6 +1,55 @@
 //! Remote host monitoring (the MobaXterm status bar below SSH sessions).
 
+use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub mount: String,
+    pub source: String,
+    pub total: u64,
+    pub used: u64,
+    pub available: u64,
+    pub percent: u32,
+}
+
+/// Read the fixed columns backwards so spaces in either name survive.
+/// df reports space available to the user separately from reserved blocks.
+fn parse_disk(line: &str) -> Option<DiskUsage> {
+    fn field(s: &str) -> Option<(&str, &str)> {
+        s.trim_end().rsplit_once(char::is_whitespace)
+    }
+
+    let (columns, mount) = line.match_indices('%').find_map(|(i, _)| {
+        let mount = line[i + 1..].trim_start();
+        (mount.starts_with('/') && line[..i].ends_with(|c: char| c.is_ascii_digit())).then_some((&line[..i], mount))
+    })?;
+    let (columns, percent) = field(columns)?;
+    let (columns, available) = field(columns)?;
+    let (columns, used) = field(columns)?;
+    let (source, total) = field(columns)?;
+    let source = source.trim_end();
+    // Skip RAM-backed system mounts, container layers and snap images. Keep a
+    // container's root volume even when it has no block device name.
+    let virtual_fs = matches!(source, "tmpfs" | "devtmpfs" | "devfs" | "udev" | "shm" | "sysfs" | "proc" | "overlay");
+    let snap = source.starts_with("/dev/loop") && (mount.starts_with("/snap/") || mount.starts_with("/var/lib/snapd/snap/"));
+    if source.is_empty() || (mount != "/" && (virtual_fs || snap)) {
+        return None;
+    }
+    let bytes = |s: &str| s.parse::<u64>().ok()?.checked_mul(1024);
+    let total = bytes(total)?;
+    if total == 0 {
+        return None;
+    }
+    Some(DiskUsage {
+        mount: mount.to_owned(),
+        source: source.to_owned(),
+        total,
+        used: bytes(used)?,
+        available: (available.parse::<i64>().ok()?.max(0) as u64).checked_mul(1024)?,
+        percent: percent.parse().ok()?,
+    })
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MonitorStats {
@@ -13,10 +62,13 @@ pub struct MonitorStats {
     pub uptime_secs: Option<u64>,
     pub users: Option<u32>,
     pub disk_percent: Option<u32>,
+    /// Root first, then the fullest volumes. Shared across UI snapshots.
+    pub disks: Arc<[DiskUsage]>,
     pub load: String,
 }
 
 /// POSIX shell loop that prints one block of statistics every 2 seconds.
+/// Where available, bound df so an unresponsive mount cannot stall the other metrics.
 /// It exits on its own as soon as the channel is closed (echo fails).
 pub const SCRIPT: &str = "sh -c \"while :; do echo @@HOST; hostname 2>/dev/null || uname -n; \
 echo @@CPU; head -n1 /proc/stat 2>/dev/null; \
@@ -25,12 +77,13 @@ echo @@NET; cat /proc/net/dev 2>/dev/null; \
 echo @@UP; cat /proc/uptime 2>/dev/null; \
 echo @@LOAD; cat /proc/loadavg 2>/dev/null; \
 echo @@USR; who 2>/dev/null | wc -l; \
-echo @@DF; df -P / 2>/dev/null | tail -n 1; \
+echo @@DF; if command -v timeout >/dev/null 2>&1; then LC_ALL=C timeout 2 df -kP 2>/dev/null; \
+else LC_ALL=C df -kP 2>/dev/null; fi; \
 echo @@END || exit 0; sleep 2; done\"";
 
 #[derive(Default)]
 pub struct MonitorParser {
-    buffer: String,
+    buffer: Vec<u8>,
     prev_cpu: Option<(u64, u64)>,
     prev_net: Option<(u64, u64, Instant)>,
 }
@@ -38,25 +91,25 @@ pub struct MonitorParser {
 impl MonitorParser {
     /// Feed raw output; returns the stats of the last complete block, if any.
     pub fn feed(&mut self, data: &[u8], now: Instant) -> Option<MonitorStats> {
-        self.buffer.push_str(&String::from_utf8_lossy(data));
         let mut latest = None;
-        while let Some(idx) = self.buffer.find("@@END") {
-            let block: String = self.buffer[..idx].to_owned();
-            let rest_start = self.buffer[idx..]
-                .find('\n')
-                .map(|n| idx + n + 1)
-                .unwrap_or(self.buffer.len());
-            self.buffer.drain(..rest_start);
-            latest = Some(self.parse_block(&block, now));
-        }
-        if self.buffer.len() > 1 << 20 {
-            self.buffer.clear();
+        // A mount name can contain @@END or span packets inside a UTF-8 character.
+        for part in data.split_inclusive(|&byte| byte == b'\n') {
+            self.buffer.extend_from_slice(part);
+            if self.buffer.len() > 1 << 20 {
+                self.buffer.clear();
+            } else if self.buffer.ends_with(b"\n@@END\n") || self.buffer.ends_with(b"\n@@END\r\n") {
+                let mut block = std::mem::take(&mut self.buffer);
+                latest = Some(self.parse_block(&String::from_utf8_lossy(&block), now));
+                block.clear();
+                self.buffer = block;
+            }
         }
         latest
     }
 
     pub fn parse_block(&mut self, block: &str, now: Instant) -> MonitorStats {
         let mut stats = MonitorStats::default();
+        let mut disks = Vec::new();
         let mut section = "";
         let mut mem_available = None;
         let mut net_rx = 0u64;
@@ -146,14 +199,18 @@ impl MonitorParser {
                 }
                 "USR" => stats.users = line.parse().ok(),
                 "DF" => {
-                    stats.disk_percent = line
-                        .split_whitespace()
-                        .find(|f| f.ends_with('%'))
-                        .and_then(|f| f.trim_end_matches('%').parse().ok());
+                    if let Some(disk) = parse_disk(line) {
+                        if disk.mount == "/" {
+                            stats.disk_percent = Some(disk.percent);
+                        }
+                        disks.push(disk);
+                    }
                 }
                 _ => {}
             }
         }
+        disks.sort_by_key(|d| (d.mount != "/", std::cmp::Reverse(d.percent)));
+        stats.disks = disks.into();
         if let Some(avail) = mem_available {
             stats.mem_used = stats.mem_total.saturating_sub(avail);
         }
@@ -210,6 +267,44 @@ mod tests {
         assert!((second.cpu_percent.unwrap() - 50.0).abs() < 0.01);
         assert!((second.net_rx_rate.unwrap() - 1000.0).abs() < 0.01);
         assert!((second.net_tx_rate.unwrap() - 250.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn disks_keep_root_first_and_preserve_available_space() {
+        let text = "@@DF\nFilesystem 1024-blocks Used Available Capacity Mounted on\n\
+                    /dev/data  200  190  10  95% /data\n\
+                    tmpfs 1024 0 1024 0% /run\n\
+                    /dev/loop3 100 100 0 100% /snap/example/1\n\
+                    overlay 100 50 40 56% /\n\
+                    /dev/empty 100 0 100 0% /backup\n\
+                    /dev/log 100 101 -1 101% /var/log\n\
+                    invalid 100 ? 0 100% /bad\n\
+                    /dev/zero 0 0 0 0% /missing\n@@END\n";
+        let stats = MonitorParser::default().feed(text.as_bytes(), Instant::now()).unwrap();
+        assert_eq!(stats.disk_percent, Some(56));
+        let mounts: Vec<_> = stats.disks.iter().map(|d| d.mount.as_str()).collect();
+        assert_eq!(mounts, ["/", "/var/log", "/data", "/backup"]);
+        let root = &stats.disks[0];
+        assert_eq!((root.used, root.available, root.total), (50 * 1024, 40 * 1024, 100 * 1024));
+        assert_eq!(stats.disks[1].available, 0);
+        assert_eq!(stats.disks[3].used, 0);
+    }
+
+    #[test]
+    fn disk_names_survive_packet_boundaries_and_new_samples_replace_old_mounts() {
+        let mut parser = MonitorParser::default();
+        let now = Instant::now();
+        let text = "@@DF\nexample.org:/Shared Disk 1024 512 512 50%\t/mnt/资料 @@END copy\n@@END\r\n";
+        let mut samples = text.as_bytes().chunks(1).filter_map(|chunk| parser.feed(chunk, now));
+        let stats = samples.next().unwrap();
+        assert!(samples.next().is_none());
+        assert_eq!(stats.disk_percent, None);
+        assert_eq!(stats.disks.len(), 1);
+        assert_eq!(stats.disks[0].source, "example.org:/Shared Disk");
+        assert_eq!(stats.disks[0].mount, "/mnt/资料 @@END copy");
+        let next = parser.feed(b"@@DF\n/dev/data 32 0 32 0% /\n@@END\n@@DF\n@@END\n", now).unwrap();
+        assert!(next.disks.is_empty());
+        assert_eq!(next.disk_percent, None);
     }
 
     #[test]

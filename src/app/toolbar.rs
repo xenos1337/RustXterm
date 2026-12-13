@@ -332,11 +332,12 @@ impl RustXtermApp {
         let resp = ui.put(edit_rect, edit);
 
         let text = self.quick_connect.trim().to_owned();
-        let tree_visible = self.settings.show_sidebar && self.sidebar == SidebarTab::Sessions;
+        let sidebar_open = self.sidebar_open();
+        let tree_visible = sidebar_open && self.sidebar == SidebarTab::Sessions;
         let matches: Vec<Uuid> = self.matching_sessions(&text).into_iter().take(8).collect();
         let pick_id = Id::unique("quick-connect-pick");
         let pick = if tree_visible { None } else { suggestion_pick(ui, &resp, pick_id, matches.len()) };
-        if resp.changed() && !text.is_empty() && self.settings.show_sidebar {
+        if resp.changed() && !text.is_empty() && sidebar_open {
             self.sidebar = SidebarTab::Sessions;
         }
         let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));

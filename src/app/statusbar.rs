@@ -1,5 +1,7 @@
 //! Per-session status / remote-monitoring bar under SSH terminals.
 
+mod disks;
+
 use super::*;
 use super::toolbar::{hover_active, paint_glyph, paint_icon, state_color, Glyph};
 use crate::motion;
@@ -73,11 +75,20 @@ struct Segments<'a> {
 
 impl Segments<'_> {
     fn add(&mut self, glyph: Option<Glyph>, text: &str, color: Color32, tip: Option<String>) {
+        let Some(rect) = self.paint(glyph, text, color) else { return };
+        if let Some(tip) = tip {
+            self.ui
+                .interact(rect, Id::unique(("status-segment", rect.left() as i32)), Sense::hover())
+                .on_hover_text(tip);
+        }
+    }
+
+    fn paint(&mut self, glyph: Option<Glyph>, text: &str, color: Color32) -> Option<Rect> {
         let galley = self.ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(theme::FONT_SMALL), color);
         let icon_w = if glyph.is_some() { 19.0 } else { 0.0 };
         let rect = Rect::from_min_max(pos2(self.x, self.bar.top()), pos2(self.x + icon_w + galley.size().x, self.bar.bottom()));
         if rect.right() > self.limit {
-            return;
+            return None;
         }
         let painter = self.ui.painter();
         if let Some(glyph) = glyph {
@@ -87,12 +98,8 @@ impl Segments<'_> {
             paint_glyph(painter, glyph, icon, icon_color);
         }
         painter.galley(pos2(rect.left() + icon_w, rect.center().y - galley.size().y / 2.0), galley, color);
-        if let Some(tip) = tip {
-            self.ui
-                .interact(rect, Id::unique(("status-segment", self.x as i32)), Sense::hover())
-                .on_hover_text(tip);
-        }
         self.x = rect.right() + SEGMENT_GAP;
+        Some(rect)
     }
 
     /// CPU history as a thin accent line with a faint fill.
@@ -234,9 +241,7 @@ impl RustXtermApp {
                     let tip = m.users.map(|n| format!("{n} user(s) logged in"));
                     seg.add(Some(Glyph::User), &who, theme::TEXT_DIM(), tip);
                 }
-                if let Some(d) = m.disk_percent {
-                    seg.add(Some(Glyph::Disk), &format!("/: {d}%"), level(d as f64, 80.0, 90.0), Some("Disk usage of /".into()));
-                }
+                seg.disk_usage(tab_id, m);
             }
             None => {
                 seg.add(None, &host, theme::TEXT(), Some(target));
