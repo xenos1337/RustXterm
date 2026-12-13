@@ -182,10 +182,24 @@ impl RustXtermApp {
         painter.galley(pos2(text_left, cy - galley.size().y / 2.0), galley, text_color);
 
         let target = t.session.target_label();
-        let resp = match osc_title {
-            Some(t) if !t.is_empty() && t != title => resp.on_hover_text(format!("{target}\n{t}")),
-            _ => resp.on_hover_text(target),
-        };
+        let resp = resp.on_hover_ui(|ui| {
+            ui.label(target);
+            let (gateway, destination) = {
+                let status = t.status.lock();
+                (status.ssh_gateway.clone(), status.ssh_destination.clone())
+            };
+            for (hop, details) in [("SSH gateway", gateway), ("SSH server", destination)] {
+                if let Some(details) = details {
+                    ui.separator();
+                    ui.strong(hop);
+                    ui.label(details);
+                }
+            }
+            if let Some(text) = osc_title.filter(|text| !text.is_empty() && *text != title) {
+                ui.separator();
+                ui.label(format!("Terminal title · {text}"));
+            }
+        });
         if close.clicked() || resp.middle_clicked() {
             self.pending.push(Action::CloseTab(id));
         } else if resp.clicked() {

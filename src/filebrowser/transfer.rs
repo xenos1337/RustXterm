@@ -1,7 +1,10 @@
 //! Transfers between the local disk and a [`RemoteFs`]: safe local names,
 //! junction-safe local walks and partial-file handling.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use futures_util::future::join_all;
 use tokio::io::AsyncWriteExt;
 
 use crate::fs::{self, Progress, RemoteFs};
@@ -64,6 +67,63 @@ pub fn local_path_for(dest: &Path, base: &str, remote: &str) -> anyhow::Result<P
     Ok(out)
 }
 
+pub(super) const WIDTH: usize = 24;
+
+pub(super) async fn run<T, F>(count: usize, width: usize, work: impl Fn(usize) -> F) -> anyhow::Result<Vec<T>>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    run_files(count, width, |_| 0, work).await
+}
+
+// Decide which files fit before starting a batch. No transfer waits for a
+// large-file permit, so draining an error never starts a queued transfer.
+// A slow failure can affect its active siblings, never a later batch.
+pub(super) async fn run_files<T, F>(
+    count: usize,
+    width: usize,
+    size: impl Fn(usize) -> u64,
+    work: impl Fn(usize) -> F,
+) -> anyhow::Result<Vec<T>>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    assert!(width > 0);
+    let mut results = Vec::new();
+    while results.len() < count {
+        let start = results.len();
+        let mut large = 0;
+        let batch = (start..count.min(start + width)).take_while(|&i| {
+            if size(i) >= 1024 * 1024 {
+                large += 1;
+            }
+            large <= 4
+        });
+        // Wait for cleanup even when an earlier future fails. join_all
+        // returns results in input order, independent of completion order.
+        for result in join_all(batch.map(&work)).await {
+            results.push(result?);
+        }
+    }
+    Ok(results)
+}
+
+// The destination's case folding and normalization rules may differ from
+// ours. Keep the old write order for possible aliases, including sanitized
+// names, device names, short names and non-UTF-8 paths converted lossily.
+pub(super) fn independent(mut paths: impl Iterator<Item = impl AsRef<str>>) -> bool {
+    let mut seen = HashSet::new();
+    paths.all(|path| {
+        let path = path.as_ref();
+        path.trim_start_matches('/').split('/').all(|name| {
+            !name.is_empty()
+                && !name.ends_with('.')
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && !is_reserved_device_name(name)
+        }) && seen.insert(path.to_ascii_lowercase())
+    })
+}
+
 /// A non-directory entry found by [`walk_remote`].
 pub struct WalkedFile {
     pub path: String,
@@ -75,24 +135,138 @@ pub struct WalkedFile {
 
 /// Collect every file below `root` (directories, parents first, are returned separately).
 pub async fn walk_remote(fs: &dyn RemoteFs, root: &str) -> anyhow::Result<(Vec<WalkedFile>, Vec<String>)> {
+    walk_tree(fs, root, None).await
+}
+
+// An entry can be prefetched before its parent reaches the DFS stack.
+// Identify it by parent listing and position, since names can repeat.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ListingKey {
+    Directory(usize),
+    Child(usize, usize),
+}
+
+const CACHE_LIMIT: usize = 2 * WIDTH;
+
+struct Listing {
+    ordinal: usize,
+    entries: anyhow::Result<Vec<fs::Entry>>,
+    children: Vec<usize>,
+}
+
+impl Listing {
+    fn new(ordinal: usize, entries: anyhow::Result<Vec<fs::Entry>>) -> Self {
+        // A wide sibling may stay cached over many levels of a deeper walk.
+        // Index its first possible requests once. We can never prefetch more
+        // children than the cache holds. The walk itself visits every entry.
+        let children = entries.as_ref().map(|items| {
+            items.iter().enumerate().rev()
+                .filter(|(_, entry)| entry.is_dir && !entry.is_link)
+                .map(|(i, _)| i)
+                .take(CACHE_LIMIT)
+                .collect()
+        }).unwrap_or_default();
+        Self { ordinal, entries, children }
+    }
+}
+
+// Follow DFS order through already available listings. Recursion is bounded
+// by the cache (two batches), regardless of the depth of the remote tree.
+// Stop on a full batch or a known error, whichever comes first.
+fn collect_requests(
+    key: ListingKey,
+    path: String,
+    ready: &HashMap<ListingKey, Listing>,
+    batch: &mut Vec<(ListingKey, String)>,
+    limit: usize,
+) -> bool {
+    let Some(listing) = ready.get(&key) else {
+        batch.push((key, path));
+        return batch.len() < limit;
+    };
+    let Ok(entries) = &listing.entries else { return false };
+    for &offset in &listing.children {
+        let child = ListingKey::Child(listing.ordinal, offset);
+        if !collect_requests(child, fs::join(&path, &entries[offset].name), ready, batch, limit) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) async fn walk_tree(
+    fs: &dyn RemoteFs,
+    root: &str,
+    progress: Option<&Progress>,
+) -> anyhow::Result<(Vec<WalkedFile>, Vec<String>)> {
     let mut files = Vec::new();
     let mut dirs = vec![root.to_owned()];
-    let mut stack = vec![root.to_owned()];
-    while let Some(dir) = stack.pop() {
-        for e in fs.list(&dir).await? {
-            let path = fs::join(&dir, &e.name);
-            if e.is_dir && !e.is_link {
-                dirs.push(path.clone());
-                stack.push(path);
+    let mut stack = vec![0];
+    let mut ready = HashMap::new();
+    let mut ordinal = 0;
+    while let Some(&next) = stack.last() {
+        let key = ListingKey::Directory(next);
+        // Drain resolved errors in DFS order, even if an earlier sibling
+        // has unlisted descendants. Never issue new requests on cancellation.
+        if !ready.contains_key(&key) && !progress.is_some_and(Progress::cancelled) {
+            // Spend at most half the remaining cache on this level.
+            // Nested siblings then leave room for active descendants.
+            let limit = WIDTH.min((CACHE_LIMIT - ready.len()).div_ceil(2));
+            let mut batch = Vec::with_capacity(limit);
+            for &i in stack.iter().rev() {
+                if !collect_requests(ListingKey::Directory(i), dirs[i].clone(), &ready, &mut batch, limit) {
+                    break;
+                }
+            }
+            // Stop admitting later siblings at the first known failure.
+            // Earlier entries must resolve to preserve DFS error order.
+            let first_error = &AtomicUsize::new(batch.len());
+            let results = join_all((0..batch.len()).map(|i| {
+                let path = &batch[i].1;
+                async move {
+                    if i > first_error.load(Ordering::Relaxed) || progress.is_some_and(Progress::cancelled) {
+                        return None;
+                    }
+                    let entries = fs.list(path).await;
+                    if entries.is_err() {
+                        first_error.fetch_min(i, Ordering::Relaxed);
+                    }
+                    Some(entries)
+                }
+            })).await;
+            for ((key, _), entries) in batch.into_iter().zip(results) {
+                let Some(entries) = entries else { continue };
+                ready.insert(key, Listing::new(ordinal, entries));
+                ordinal += 1;
+            }
+        }
+        // Consume results (including errors) only in walk order. New children
+        // take priority over prefetched siblings, even when a sibling failed.
+        stack.pop();
+        let Some(listing) = ready.remove(&key) else {
+            assert!(progress.is_some_and(Progress::cancelled), "top of stack was not prefetched");
+            continue;
+        };
+        for (offset, entry) in listing.entries?.into_iter().enumerate() {
+            let path = fs::join(&dirs[next], &entry.name);
+            if entry.is_dir && !entry.is_link {
+                if let Some(child) = ready.remove(&ListingKey::Child(listing.ordinal, offset)) {
+                    ready.insert(ListingKey::Directory(dirs.len()), child);
+                }
+                stack.push(dirs.len());
+                dirs.push(path);
             } else {
                 files.push(WalkedFile {
                     path,
-                    size: e.size,
-                    is_link: e.is_link,
-                    dir_link: e.is_dir && e.is_link,
+                    size: entry.size,
+                    is_link: entry.is_link,
+                    dir_link: entry.is_dir && entry.is_link,
                 });
             }
         }
+    }
+    if let Some(p) = progress {
+        p.check()?;
     }
     Ok((files, dirs))
 }

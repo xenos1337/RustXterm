@@ -20,6 +20,15 @@ use parking_lot::Mutex;
 /// The repository from Cargo.toml (`https://github.com/<owner>/<name>`).
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 
+const MAX_ASSET: u64 = 256 * 1024 * 1024;
+const MAX_CHECKSUMS: u64 = 1024 * 1024;
+const TAR: &str = "/usr/bin/tar";
+const TAR_ALT: &str = "/bin/tar";
+const DITTO: &str = "/usr/bin/ditto";
+const PKEXEC: &str = "/usr/bin/pkexec";
+const DPKG: &str = "/usr/bin/dpkg";
+const DPKG_DEB: &str = "/usr/bin/dpkg-deb";
+
 /// Command-line flag of a restart after an update: reopen the sessions that were open.
 pub const RESTORE_ARG: &str = "--restore";
 
@@ -32,7 +41,17 @@ pub enum Outcome {
 }
 
 /// Filled in by a background check; the UI takes it when it is ready.
-pub type Pending = Arc<Mutex<Option<Outcome>>>;
+pub struct Pending {
+    pub result: Arc<Mutex<Option<Outcome>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // A superseded check must not keep following redirects.
+        self.task.abort();
+    }
+}
 
 /// The page of release `version`.
 pub fn release_url(version: &str) -> String {
@@ -61,28 +80,42 @@ fn version_from_url(url: &str) -> Option<String> {
 
 /// HTTPS client for github.com and its download hosts. No overall timeout (a
 /// download can take a while), but a connection that goes quiet fails.
-fn client() -> anyhow::Result<reqwest::Client> {
-    let (tls, _) = crate::fs::tls::client_config("github.com", 443)?;
-    Ok(reqwest::Client::builder()
-        .tls_backend_preconfigured((*tls).clone())
+fn client(require_hybrid_tls: bool) -> anyhow::Result<reqwest::Client> {
+    Ok(https_client("github.com", 443, require_hybrid_tls)?.0)
+}
+
+fn https_client(
+    host: &str,
+    port: u16,
+    require_hybrid_tls: bool,
+) -> anyhow::Result<(reqwest::Client, Arc<crate::fs::tls::Verifier>)> {
+    let (tls, verifier) = crate::fs::tls::client_config(host, port, require_hybrid_tls)?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .user_agent(concat!("RustXterm/", env!("CARGO_PKG_VERSION")))
-        .build()?)
+        .build()?;
+    Ok((client, verifier))
 }
 
-async fn latest() -> anyhow::Result<String> {
-    let response = client()?.get(format!("{REPOSITORY}/releases/latest")).send().await?;
+async fn latest(require_hybrid_tls: bool) -> anyhow::Result<String> {
+    let response = client(require_hybrid_tls)?.get(format!("{REPOSITORY}/releases/latest")).send().await?;
     let url = response.url().to_string();
     version_from_url(&url).ok_or_else(|| anyhow::anyhow!("no release found ({})", response.status()))
 }
 
 /// Start a check in the background; `ctx` is repainted when the result is in.
-pub fn spawn(ctx: egui::Context) -> Pending {
-    let pending: Pending = Arc::new(Mutex::new(None));
-    let slot = pending.clone();
-    crate::util::runtime().spawn(async move {
-        let outcome = match tokio::time::timeout(Duration::from_secs(30), latest()).await {
+pub fn spawn(ctx: egui::Context, require_hybrid_tls: bool) -> Pending {
+    spawn_check(ctx, latest(require_hybrid_tls))
+}
+
+fn spawn_check(ctx: egui::Context, query: impl Future<Output = anyhow::Result<String>> + Send + 'static) -> Pending {
+    let result = Arc::new(Mutex::new(None));
+    let slot = result.clone();
+    let task = crate::util::runtime().spawn(async move {
+        let outcome = match tokio::time::timeout(Duration::from_secs(30), query).await {
             Ok(Ok(version)) => Outcome::Latest(version),
             Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
             Err(_) => Outcome::Failed("GitHub did not answer".to_owned()),
@@ -90,7 +123,7 @@ pub fn spawn(ctx: egui::Context) -> Pending {
         *slot.lock() = Some(outcome);
         ctx.request_repaint();
     });
-    pending
+    Pending { result, task }
 }
 
 // ------------------------------------------------------------------ installing
@@ -184,7 +217,7 @@ fn detect(exe: &Path) -> Option<Method> {
         return None;
     }
     if exe.starts_with("/usr") {
-        let packaged = ["/var/lib/dpkg/info/rustxterm.list", "/usr/bin/dpkg", "/usr/bin/pkexec"]
+        let packaged = ["/var/lib/dpkg/info/rustxterm.list", DPKG, PKEXEC, DPKG_DEB]
             .iter()
             .all(|p| Path::new(p).is_file());
         return packaged.then(|| Method::Deb(exe.to_owned()));
@@ -233,10 +266,22 @@ pub struct Job {
     file: PathBuf,
 }
 
+fn download_path(dir: &Path, method: &Method, version: &str) -> PathBuf {
+    // Deferred installers reopen the asset after RustXterm exits. Give each
+    // job its own verified file, even for two attempts at the same release.
+    let asset = method.asset(version);
+    if method.installs_on_restart() {
+        let id = uuid::Uuid::new_v4().simple();
+        dir.join(format!("RustXterm-{version}-{id}")).join(asset)
+    } else {
+        dir.join(asset)
+    }
+}
+
 /// Download, check and (where that needs no restart) put in place `version`.
-pub fn start(ctx: egui::Context, version: String, method: Method) -> Job {
+pub fn start(ctx: egui::Context, version: String, method: Method, require_hybrid_tls: bool) -> Job {
     let stage = Arc::new(Mutex::new(Stage::Downloading { received: 0, total: None }));
-    let file = download_dir().join(method.asset(&version));
+    let file = download_path(&download_dir(), &method, &version);
     let job = Job {
         version: version.clone(),
         method: method.clone(),
@@ -245,11 +290,11 @@ pub fn start(ctx: egui::Context, version: String, method: Method) -> Job {
         file: file.clone(),
     };
     crate::util::runtime().spawn(async move {
-        let result = async {
-            download(&version, &file, &stage, &ctx).await?;
-            tokio::task::spawn_blocking(move || prepare(&method, &file)).await?
-        }
-        .await;
+        let base = format!("{REPOSITORY}/releases/download/v{version}");
+        let result = match client(require_hybrid_tls) {
+            Ok(client) => download_and_prepare(&client, &base, method, file, &stage, &ctx).await,
+            Err(e) => Err(e),
+        };
         *stage.lock() = match result {
             Ok(()) => Stage::Ready,
             Err(e) => Stage::Failed(format!("{e:#}")),
@@ -288,35 +333,68 @@ fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex(context.finish().as_ref()))
 }
 
-/// Download the release asset `file` names into `file`, checked against the
-/// release's `SHA256SUMS`. A complete earlier download is reused.
-async fn download(version: &str, file: &Path, stage: &Mutex<Stage>, ctx: &egui::Context) -> anyhow::Result<()> {
+async fn download_and_prepare(
+    client: &reqwest::Client,
+    base: &str,
+    method: Method,
+    file: PathBuf,
+    stage: &Mutex<Stage>,
+    ctx: &egui::Context,
+) -> anyhow::Result<()> {
+    check_release(&method, &file)?;
+    let deferred = method.installs_on_restart();
+    let result = async {
+        download_from(client, base, &file, stage, ctx, MAX_ASSET).await?;
+        let verified = file.clone();
+        tokio::task::spawn_blocking(move || prepare(&method, &verified)).await?
+    }.await;
+    if deferred && result.is_err() {
+        // This job owns its file. Remove its directory only if empty.
+        let _ = tokio::fs::remove_file(&file).await;
+        if let Some(dir) = file.parent() {
+            let _ = tokio::fs::remove_dir(dir).await;
+        }
+    }
+    result
+}
+
+/// Verify a complete earlier download before reusing it. Deferred installers
+/// use private job paths, so they always get their own download.
+async fn download_from(
+    client: &reqwest::Client,
+    base: &str,
+    file: &Path,
+    stage: &Mutex<Stage>,
+    ctx: &egui::Context,
+    limit: u64,
+) -> anyhow::Result<()> {
     use tokio::io::AsyncWriteExt;
 
     let name = file.file_name().and_then(|n| n.to_str()).context("bad file name")?;
-    let base = format!("{REPOSITORY}/releases/download/v{version}");
-    let client = client()?;
-    let sums = client
-        .get(format!("{base}/SHA256SUMS"))
-        .send()
-        .await?
-        .error_for_status()
-        .context("this release has no checksums")?
-        .text()
-        .await?;
-    let expected = checksum_for(&sums, name).with_context(|| format!("this release has no {name}"))?;
-    if sha256_file(file).is_ok_and(|actual| actual == expected) {
+    let mut listing = client.get(format!("{base}/SHA256SUMS")).send().await?
+        .error_for_status().context("this release has no checksums")?;
+    let mut sums = Vec::new();
+    while let Some(chunk) = listing.chunk().await? {
+        anyhow::ensure!((sums.len() + chunk.len()) as u64 <= MAX_CHECKSUMS, "checksum listing is too large");
+        sums.extend_from_slice(&chunk);
+    }
+    let expected = checksum_for(std::str::from_utf8(&sums)?, name).with_context(|| format!("this release has no {name}"))?;
+    if file.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() <= limit)
+        && sha256_file(file).is_ok_and(|actual| actual == expected)
+    {
         return Ok(());
     }
 
     let mut response = client.get(format!("{base}/{name}")).send().await?.error_for_status()?;
     let total = response.content_length();
+    anyhow::ensure!(total.is_none_or(|n| n <= limit), "update exceeds the download limit");
     tokio::fs::create_dir_all(file.parent().context("bad path")?).await?;
-    let part = with_suffix(file, ".part");
-    let mut out = tokio::fs::File::create(&part).await?;
+    let part = Scratch::beside(file, ".part");
+    let mut out = tokio::fs::File::create_new(&part.0).await?;
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
-    let mut received = 0;
+    let mut received = 0u64;
     while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(chunk.len() as u64 <= limit - received, "update exceeds the download limit");
         context.update(&chunk);
         out.write_all(&chunk).await?;
         received += chunk.len() as u64;
@@ -325,35 +403,115 @@ async fn download(version: &str, file: &Path, stage: &Mutex<Stage>, ctx: &egui::
     }
     out.flush().await?;
     drop(out);
-    if hex(context.finish().as_ref()) != expected {
-        let _ = tokio::fs::remove_file(&part).await;
-        anyhow::bail!("the download is damaged (checksum mismatch)");
-    }
-    tokio::fs::rename(&part, file).await?;
+    anyhow::ensure!(hex(context.finish().as_ref()) == expected, "the download is damaged (checksum mismatch)");
+    tokio::fs::rename(&part.0, file).await?;
     Ok(())
 }
 
-/// Put the downloaded update in place where that needs no restart.
+/// Each attempt has its own staging names. A failed operation must not
+/// remove a directory or partial download belonging to another instance.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn beside(path: &Path, suffix: &str) -> Self {
+        Self(path.with_file_name(format!(".rustxterm-{}{suffix}", uuid::Uuid::new_v4().simple())))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if self.0.is_dir() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        } else {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn check_release<'a>(method: &Method, file: &'a Path) -> anyhow::Result<&'a str> {
+    let name = file.file_name().and_then(|n| n.to_str()).context("bad update file name")?;
+    let version = name.strip_prefix("RustXterm-").and_then(|s| s.split_once('-')).context("bad release name")?.0;
+    anyhow::ensure!(method.asset(version) == name && is_newer(version, env!("CARGO_PKG_VERSION")),
+                    "expected a newer RustXterm release");
+    Ok(version)
+}
+
+/// Run the actual candidate, with a deadline and a small bounded reply.
+/// Called on the install worker, never the UI thread.
+fn smoke(exe: &Path, version: &str) -> anyhow::Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    anyhow::ensure!(exe.symlink_metadata()?.is_file(), "missing staged executable");
+    crate::util::runtime().block_on(async {
+        let mut command = tokio::process::Command::new(exe);
+        command.arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        // A concurrent fork can briefly inherit the write handle of the
+        // staged copy. Retry only until that handle closes on exec.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut child = loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e).context("couldn't start the staged update"),
+            }
+        };
+        let mut pipe = child.stdout.take().context("no version output")?.take(128);
+        let mut answer = String::new();
+        let check = async {
+            pipe.read_to_string(&mut answer).await?;
+            if answer.len() == 128 {
+                return Err(std::io::Error::other("excessive version output"));
+            }
+            child.wait().await
+        };
+        let status = tokio::time::timeout(Duration::from_secs(10), check).await.context("update self-check timed out")??;
+        anyhow::ensure!(status.success() && answer.trim_end() == format!("RustXterm {version}"),
+                        "the staged update failed its version check");
+        Ok(())
+    })
+}
+
 fn prepare(method: &Method, file: &Path) -> anyhow::Result<()> {
+    let version = check_release(method, file)?;
+    let dir = Scratch::beside(file, ".extracted");
     match method {
-        Method::WindowsSetup { .. } | Method::Deb(_) => Ok(()),
-        Method::ReplaceExe(exe) if cfg!(windows) => replace_exe(exe, file),
+        // The installer checks its embedded executable before installation.
+        Method::WindowsSetup { .. } => Ok(()),
+        Method::ReplaceExe(exe) if cfg!(windows) => replace_exe(exe, file, |path| smoke(path, version)),
         Method::ReplaceExe(exe) => {
-            let dir = with_suffix(file, ".extracted");
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
-            run(std::process::Command::new("tar").arg("-xzf").arg(file).arg("-C").arg(&dir).arg("rustxterm"))?;
-            let result = replace_exe(exe, &dir.join("rustxterm"));
-            let _ = std::fs::remove_dir_all(&dir);
-            result
+            std::fs::create_dir(&dir.0)?;
+            // Some tar implementations spawn gzip. Give the extractor
+            // only system tool directories and no inherited tar options.
+            let tar = if Path::new(TAR).is_file() { TAR } else { TAR_ALT };
+            run(std::process::Command::new(tar)
+                .env_clear().env("PATH", "/usr/bin:/bin")
+                .arg("-xzf").arg(file).arg("-C").arg(&dir.0).arg("rustxterm"))?;
+            replace_exe(exe, &dir.0.join("rustxterm"), |path| smoke(path, version))
         }
         Method::MacBundle(app) => {
-            let dir = with_suffix(file, ".extracted");
-            let _ = std::fs::remove_dir_all(&dir);
-            run(std::process::Command::new("ditto").arg("-x").arg("-k").arg(file).arg(&dir))?;
-            let result = replace_bundle(app, &dir.join("RustXterm.app"));
-            let _ = std::fs::remove_dir_all(&dir);
-            result
+            std::fs::create_dir(&dir.0)?;
+            run(std::process::Command::new(DITTO).arg("-x").arg("-k").arg(file).arg(&dir.0))?;
+            replace_bundle(app, &dir.0.join("RustXterm.app"), version)
+        }
+        Method::Deb(_) => {
+            std::fs::create_dir(&dir.0)?;
+            // cargo-deb can append a Debian revision to the release version.
+            for (field, expected) in [("Package", "rustxterm"), ("Version", version)] {
+                let output = std::process::Command::new(DPKG_DEB).arg("--field").arg(file).arg(field).output()?;
+                let value = std::str::from_utf8(&output.stdout)?.trim_end();
+                let matches = value == expected || (field == "Version" &&
+                    value.rsplit_once('-').is_some_and(|(v, rev)| v == version && !rev.is_empty()));
+                anyhow::ensure!(output.status.success() && matches, "unexpected Debian package {field}");
+            }
+            run(std::process::Command::new(DPKG_DEB).arg("--extract").arg(file).arg(&dir.0))?;
+            smoke(&dir.0.join("usr/bin/rustxterm"), version)
         }
     }
 }
@@ -368,58 +526,63 @@ fn run(command: &mut std::process::Command) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Replace the executable `exe` with `new`.
-fn replace_exe(exe: &Path, new: &Path) -> anyhow::Result<()> {
-    // Copy next to the executable first, so the swap is a rename on one volume.
-    let staged = with_suffix(exe, ".new");
-    std::fs::copy(new, &staged).context("couldn't write the new version")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-        // The running process keeps the old file; the path now names the new one.
-        std::fs::rename(&staged, exe).context("couldn't replace the executable")?;
-    }
-    #[cfg(windows)]
-    {
-        // A running executable can be renamed but not overwritten. The old one is
-        // deleted at the next start (see `clean_up`).
-        let old = with_suffix(exe, ".old");
-        let _ = std::fs::remove_file(&old);
-        if let Err(e) = std::fs::rename(exe, &old) {
-            let _ = std::fs::remove_file(&staged);
-            return Err(anyhow::Error::new(e).context("couldn't move the running version aside"));
-        }
-        if let Err(e) = std::fs::rename(&staged, exe) {
-            let _ = std::fs::rename(&old, exe);
-            return Err(anyhow::Error::new(e).context("couldn't replace the executable"));
-        }
+/// Keep the old copy until the second rename succeeds. A failed rollback
+/// must leave the backup in place for manual recovery.
+fn swap_with_backup(current: &Path, staged: &Path, old: &Path) -> anyhow::Result<()> {
+    std::fs::rename(current, old).context("couldn't move the running version aside")?;
+    if let Err(e) = std::fs::rename(staged, current) {
+        std::fs::rename(old, current).with_context(|| format!("replacement failed ({e}) and rollback failed, backup at {}", old.display()))?;
+        return Err(anyhow::Error::new(e).context("couldn't replace the application"));
     }
     Ok(())
 }
 
-/// Replace the app bundle `app` with `new` (macOS).
-fn replace_bundle(app: &Path, new: &Path) -> anyhow::Result<()> {
-    anyhow::ensure!(new.join("Contents/MacOS/rustxterm").is_file(), "the download holds no RustXterm.app");
-    let parent = app.parent().context("bad path")?;
-    let name = app.file_name().context("bad path")?.to_string_lossy();
-    let staged = parent.join(format!(".{name}.new"));
-    let old = parent.join(format!(".{name}.old"));
-    let _ = std::fs::remove_dir_all(&staged);
-    let _ = std::fs::remove_dir_all(&old);
-    // ditto copies across volumes and keeps the signature's extended attributes.
-    run(std::process::Command::new("ditto").arg(new).arg(&staged))?;
-    if let Err(e) = std::fs::rename(app, &old) {
-        let _ = std::fs::remove_dir_all(&staged);
-        return Err(anyhow::Error::new(e).context("couldn't move the running version aside"));
+fn replace_exe(exe: &Path, new: &Path, verify: impl FnOnce(&Path) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    // Copy and verify next to the executable, so the final rename is on one volume.
+    let staged = Scratch::beside(exe, ".new.exe");
+    anyhow::ensure!(new.symlink_metadata()?.is_file(), "missing new executable");
+    std::fs::copy(new, &staged.0).context("couldn't write the new version")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged.0, std::fs::Permissions::from_mode(0o755))?;
     }
-    if let Err(e) = std::fs::rename(&staged, app) {
-        let _ = std::fs::rename(&old, app);
-        return Err(anyhow::Error::new(e).context("couldn't replace the app"));
+    verify(&staged.0)?;
+    #[cfg(unix)]
+    std::fs::rename(&staged.0, exe).context("couldn't replace the executable")?;
+    #[cfg(windows)]
+    {
+        // The running file can be renamed, but it can only be deleted on restart.
+        let old = with_suffix(exe, ".old");
+        let _ = std::fs::remove_file(&old);
+        swap_with_backup(exe, &staged.0, &old)?;
     }
-    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
+
+fn replace_bundle(app: &Path, new: &Path, version: &str) -> anyhow::Result<()> {
+    let staged = Scratch::beside(app, ".new.app");
+    // ditto copies across volumes and keeps the signature's extended attributes.
+    run(std::process::Command::new(DITTO).arg(new).arg(&staged.0))?;
+    smoke(&staged.0.join("Contents/MacOS/rustxterm"), version)?;
+    install_bundle(app, &staged.0)
+}
+
+fn install_bundle(app: &Path, staged: &Path) -> anyhow::Result<()> {
+    // Don't reuse or clean up a previous failed rollback's backup.
+    let old = with_suffix(staged, ".old");
+    swap_with_backup(app, staged, &old)?;
+    let _ = std::fs::remove_dir_all(old);
+    Ok(())
+}
+
+const INSTALL_DEB: &str = r#"while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done
+"$6" "$7" -i "$2"
+status=$?
+/bin/rm -f -- "$2"
+/bin/rmdir -- "$8" 2>/dev/null
+if [ "$3" = 1 ]; then exec "$4" "$5"; fi
+exit "$status""#;
 
 impl Job {
     /// Start what finishes the update once this process exits: the new version
@@ -438,7 +601,8 @@ impl Job {
             }
             Method::WindowsSetup { all_users } => {
                 let mut c = Command::new(&self.file);
-                c.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]);
+                c.args(["/UPDATE=1", "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-"]);
+                c.arg(format!("/EXPECTED={}", self.version));
                 c.arg(if *all_users { "/ALLUSERS" } else { "/CURRENTUSER" });
                 if relaunch {
                     // The setup starts the new version (see packaging/windows/rustxterm.iss).
@@ -452,17 +616,15 @@ impl Job {
                 }
                 // Wait for this process to exit, so the new one is not opened next to it.
                 let mut c = Command::new("/bin/sh");
-                c.args(["-c", r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec open -n "$2" --args "$3""#, "sh", &pid]);
+                c.args(["-c", r#"while kill -0 "$1" 2>/dev/null; do /bin/sleep 0.2; done; exec /usr/bin/open -n "$2" --args "$3""#, "sh", &pid]);
                 c.arg(app).arg(RESTORE_ARG);
                 c
             }
             Method::Deb(exe) => {
-                let script = r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-pkexec dpkg -i "$2"
-[ "$3" = 1 ] && exec "$4" "$5""#;
                 let mut c = Command::new("/bin/sh");
-                c.args(["-c", script, "sh", &pid]).arg(&self.file);
-                c.arg(if relaunch { "1" } else { "0" }).arg(exe).arg(RESTORE_ARG);
+                c.args(["-c", INSTALL_DEB, "sh", &pid]).arg(&self.file);
+                c.arg(if relaunch { "1" } else { "0" }).arg(exe).arg(RESTORE_ARG).arg(PKEXEC).arg(DPKG);
+                c.arg(self.file.parent().expect("download has a private directory"));
                 c
             }
         };
@@ -560,9 +722,16 @@ mod tests {
         let new = dir.join("download");
         std::fs::write(&exe, b"old").unwrap();
         std::fs::write(&new, b"new").unwrap();
-        replace_exe(&exe, &new).unwrap();
+        let mut candidate = PathBuf::new();
+        replace_exe(&exe, &new, |staged| {
+            candidate = staged.to_owned();
+            assert_eq!(std::fs::read(&exe)?, b"old");
+            assert_eq!(std::fs::read(staged)?, b"new");
+            Ok(())
+        }).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         assert!(!with_suffix(&exe, ".new").exists());
+        assert!(!candidate.exists());
         if cfg!(windows) {
             assert_eq!(std::fs::read(with_suffix(&exe, ".old")).unwrap(), b"old");
         }
@@ -573,7 +742,7 @@ mod tests {
     #[test]
     #[ignore]
     fn update_live_check_finds_the_latest_release() {
-        let version = crate::util::runtime().block_on(latest()).unwrap();
+        let version = crate::util::runtime().block_on(latest(false)).unwrap();
         println!("latest release: {version}");
         assert!(parse(&version).is_some());
     }

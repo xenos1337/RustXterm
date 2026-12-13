@@ -4818,6 +4818,7 @@ dependencies = [
  "egui_extras",
  "futures-util",
  "ico",
+ "ml-kem",
  "oo7",
  "parking_lot 0.13.0",
  "portable-pty",
@@ -4828,6 +4829,7 @@ dependencies = [
  "ring",
  "russh",
  "russh-sftp",
+ "rustix 1.1.6",
  "rustls",
  "rustls-platform-verifier",
  "security-framework",
@@ -4841,6 +4843,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.101.0",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]
