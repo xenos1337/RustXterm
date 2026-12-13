@@ -1,12 +1,13 @@
 //! egui widget that renders a terminal grid and turns user input into bytes.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
-use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::color::{COUNT, Colors};
 use alacritty_terminal::term::search::Match;
 use alacritty_terminal::term::{Term, TermDamage, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AColor, CursorShape, NamedColor};
@@ -51,6 +52,8 @@ fn refocus(ui: &Ui, response: &egui::Response) {
 type MetricsKey = (u32, u32, u64, u32, u32);
 
 pub struct ViewState {
+    font: FontId,
+    paint: GridPaint,
     metrics: Option<(MetricsKey, Vec2, f32)>,
     /// Drawn cursor position (smooth cursor).
     glide: CursorGlide,
@@ -77,6 +80,8 @@ pub struct ViewState {
 impl Default for ViewState {
     fn default() -> Self {
         ViewState {
+            font: term_font(0.0),
+            paint: GridPaint::default(),
             metrics: None,
             glide: CursorGlide::default(),
             scroll: SmoothScroll::default(),
@@ -203,16 +208,16 @@ fn index_color(i: usize, colors: &Colors, palette: &Palette) -> Color32 {
     }
 }
 
-fn resolve(color: AColor, colors: &Colors, palette: &Palette) -> Color32 {
+fn resolve(color: AColor, colors: &[Color32; COUNT]) -> Color32 {
     match color {
         AColor::Spec(rgb) => Color32::from_rgb(rgb.r, rgb.g, rgb.b),
-        AColor::Indexed(i) => index_color(i as usize, colors, palette),
-        AColor::Named(n) => index_color(n as usize, colors, palette),
+        AColor::Indexed(i) => colors[i as usize],
+        AColor::Named(n) => colors[n as usize],
     }
 }
 
 /// Foreground/background of a cell after bold, dim, inverse and hidden attributes.
-fn cell_colors(cell: &Cell, colors: &Colors, palette: &Palette, bold_as_bright: bool) -> (Color32, Color32) {
+fn cell_colors(cell: &Cell, colors: &[Color32; COUNT], bold_as_bright: bool) -> (Color32, Color32) {
     let flags = cell.flags;
     let mut fg = cell.fg;
     if bold_as_bright && flags.contains(Flags::BOLD) && !flags.contains(Flags::DIM) {
@@ -223,8 +228,8 @@ fn cell_colors(cell: &Cell, colors: &Colors, palette: &Palette, bold_as_bright: 
             other => other,
         };
     }
-    let mut fg_c = resolve(fg, colors, palette);
-    let mut bg_c = resolve(cell.bg, colors, palette);
+    let mut fg_c = resolve(fg, colors);
+    let mut bg_c = resolve(cell.bg, colors);
     if flags.contains(Flags::DIM) {
         fg_c = lerp_color(bg_c, fg_c, 0.66);
     }
@@ -352,6 +357,74 @@ fn url_selection(term: &Term<Listener>, point: Point) -> Option<Selection> {
     Some(sel)
 }
 
+/// Inputs to the grid paint commands. The scrollbar, search results, cursor
+/// overlays, bell and input handling remain live on every frame.
+#[derive(PartialEq)]
+struct GridStyle {
+    metrics: MetricsKey,
+    origin: Pos2,
+    cols: usize,
+    rows: usize,
+    offset: i32,
+    selection: Option<SelectionRange>,
+    block_cursor: Option<(i32, usize)>,
+    cursor_color: Color32,
+    default_bg: Color32,
+    selection_bg: Color32,
+    colors: [Color32; COUNT],
+    highlight: Option<HighlightRules>,
+    bold_as_bright: bool,
+}
+
+#[derive(Default)]
+struct GridPaint {
+    style: Option<GridStyle>,
+    atlas: Option<Arc<egui::Galley>>,
+    cells: Vec<Cell>,
+    backgrounds: Vec<BgRect>,
+    powerline: Vec<boxdraw::Powerline>,
+    shapes: Vec<Shape>,
+}
+
+impl GridPaint {
+    /// Output and animations skip the snapshot. For a quiet frame, compare
+    /// the actual cells too. Output can arrive between reading the counter
+    /// and locking the grid, and the emulator always damages the cursor.
+    fn reuse(&mut self, grid: &Grid<Cell>, style: GridStyle, atlas: Option<Arc<egui::Galley>>) -> bool {
+        if let Some(atlas) = atlas {
+            // Quiet frames never show a partially scrolled row. Only the
+            // highlighter reads the preceding row and adjoining soft wraps.
+            let mut first = -style.offset;
+            let mut last = first + style.rows as i32 - 1;
+            if style.highlight.is_some() {
+                first = (first - HIGHLIGHT_MAX_ROWS).max(grid.topmost_line().0);
+                last = (last + HIGHLIGHT_MAX_ROWS - 1).min(grid.bottommost_line().0);
+            }
+            let rows = || (first..=last).map(|line| &grid[Line(line)][..]);
+            if self.style.as_ref() == Some(&style)
+                && self.atlas.as_ref().is_some_and(|old| Arc::ptr_eq(old, &atlas))
+                && self.cells.chunks_exact(style.cols).eq(rows())
+            {
+                return true;
+            }
+            self.cells.clear();
+            for row in rows() {
+                self.cells.extend_from_slice(row);
+            }
+            self.style = Some(style);
+            self.atlas = Some(atlas);
+        } else {
+            self.cells.clear();
+            self.style = None;
+            self.atlas = None;
+        }
+        self.backgrounds.clear();
+        self.powerline.clear();
+        self.shapes.clear();
+        false
+    }
+}
+
 struct BgRect {
     row: i32,
     col: usize,
@@ -447,7 +520,8 @@ pub fn show(
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
     let settings = params.settings;
-    let font = term_font(params.font_size);
+    state.font.size = params.font_size;
+    let font = state.font.clone();
 
     state.ctx.get_or_insert_with(|| ctx.clone());
     let now = ctx.input(|i| i.time);
@@ -968,13 +1042,16 @@ pub fn show(
     }
 
     // ------------------------------------------------------- collect content
-    let palette = term.palette.lock().clone();
     let highlight_rules = *term.options.highlight.lock();
-    let default_bg = c32(palette.background);
-    let selection_bg = c32(palette.selection);
     let scroll_px = state.scroll_px;
 
-    let mut bgs: Vec<BgRect> = Vec::new();
+    // egui invalidates its galley cache whenever the font atlas is replaced.
+    // Keep an empty job alive in that cache as an identity check. Eviction or
+    // invalidation changes its Arc and forces us to rebuild all glyph UVs.
+    let atlas = (new_output == 0 && scroll_px == 0.0)
+        .then(|| ctx.fonts_mut(|f| f.layout_job(LayoutJob::default())));
+    let paint = &mut state.paint;
+    let reused;
     let mut runs: Vec<TextRun> = Vec::new();
     let mut specials: Vec<SpecialGlyph> = Vec::new();
     let mut under: [Option<UnderCursor>; 8] = [None; 8];
@@ -983,7 +1060,7 @@ pub fn show(
     let offset_now;
     let term_bg;
     let cursor_color;
-    {
+    'collect: {
         let mut core = term.core.lock();
         if let Some(wait) = core.check_sync_timeout() {
             ctx.request_repaint_after(wait);
@@ -995,14 +1072,20 @@ pub fn show(
         history = t.grid().history_size();
         let blinking = t.cursor_style().blinking;
         let content = t.renderable_content();
-        let colors = content.colors;
+        let palette = term.palette.lock();
+        let background = palette.background;
+        let default_bg = c32(background);
+        let selection_bg = c32(palette.selection);
+        // Resolve the indexed colour cube and dynamic OSC overrides once per frame.
+        let colors = std::array::from_fn(|i| index_color(i, content.colors, &palette));
         offset_now = content.display_offset;
-        term_bg = index_color(NamedColor::Background as usize, colors, &palette);
+        term_bg = colors[NamedColor::Background as usize];
         cursor_color = settings
             .cursor_color
             .map(c32)
-            .or_else(|| colors[NamedColor::Cursor as usize].map(|c| Color32::from_rgb(c.r, c.g, c.b)))
+            .or_else(|| content.colors[NamedColor::Cursor as usize].map(|c| Color32::from_rgb(c.r, c.g, c.b)))
             .unwrap_or_else(|| c32(palette.cursor));
+        drop(palette);
         let cursor = content.cursor;
         let cursor_row = cursor.point.line.0 + content.display_offset as i32;
         let cursor_col = cursor.point.column.0;
@@ -1058,6 +1141,27 @@ pub fn show(
         let offset = content.display_offset as i32;
         // Mid smooth-scroll the line above the view peeks in at the top.
         let extra_line = (scroll_px > 0.0 && offset_now < history).then(|| Line(-offset - 1));
+        let style = GridStyle {
+            metrics: metrics_key,
+            origin: text_rect.min,
+            cols,
+            rows,
+            offset,
+            selection,
+            block_cursor: block_cursor_here.then_some((cursor_row, cursor_col)),
+            cursor_color,
+            default_bg,
+            selection_bg,
+            colors,
+            highlight: highlight_rules,
+            bold_as_bright: settings.bold_as_bright,
+        };
+        let atlas = atlas.filter(|_| overlay_span.is_none());
+        reused = paint.reuse(t.grid(), style, atlas);
+        if reused {
+            break 'collect;
+        }
+        let bgs = &mut paint.backgrounds;
         // Highlighted stretches of each drawn row, from row -1 (the line peeking in).
         let mut highlights: Vec<Vec<highlight::Span>> = vec![Vec::new(); rows + 1];
         if let Some(rules) = highlight_rules {
@@ -1081,13 +1185,13 @@ pub fn show(
             let col = point.column.0;
             let width = if flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
 
-            let (mut fg, cell_bg) = cell_colors(cell, colors, &palette, settings.bold_as_bright);
+            let (mut fg, cell_bg) = cell_colors(cell, &colors, settings.bold_as_bright);
             // Highlights apply only where the program used the default colours.
             let plain = cell.fg == AColor::Named(NamedColor::Foreground)
                 && cell.bg == AColor::Named(NamedColor::Background)
                 && !flags.intersects(Flags::INVERSE | Flags::HIDDEN | Flags::DIM);
             if plain && let Some(kind) = highlight_at(row, col) {
-                fg = index_color(kind.ansi_index(palette.background), colors, &palette);
+                fg = colors[kind.ansi_index(background)];
             }
             let mut bg = cell_bg;
             let selected = selection.is_some_and(|s| {
@@ -1164,10 +1268,12 @@ pub fn show(
                     }
                 }
                 flush_run(current.take(), &mut runs);
+                let mut text = String::with_capacity(16);
+                text.push(c);
                 current = Some(TextRun {
                     row,
                     col,
-                    text: c.to_string(),
+                    text,
                     pending_spaces: 0,
                     cells: 1,
                     fg,
@@ -1227,10 +1333,10 @@ pub fn show(
     };
     let gp = &grid_painter;
 
-    for b in &bgs {
+    gp.extend(paint.backgrounds.iter().map(|b| {
         let r = Rect::from_min_max(pos2(x_of(b.col), y_of(b.row)), pos2(x_of(b.col + b.cols), y_of(b.row + 1)));
-        gp.rect_filled(r, 0.0, b.color);
-    }
+        Shape::rect_filled(r, 0.0, b.color)
+    }));
 
     // Find matches, under the text; the current one stronger and outlined.
     if find_matches_visible {
@@ -1262,28 +1368,6 @@ pub fn show(
         }
     }
 
-    let mut box_mesh = Mesh::default();
-    for s in &specials {
-        let r = Rect::from_min_max(pos2(x_of(s.col), y_of(s.row)), pos2(x_of(s.col + 1), y_of(s.row + 1)));
-        if !boxdraw::draw(gp, &mut box_mesh, s.c, r, s.fg, ppp) {
-            runs.push(TextRun {
-                row: s.row,
-                col: s.col,
-                text: s.c.to_string(),
-                pending_spaces: 0,
-                cells: 1,
-                fg: s.fg,
-                italic: false,
-                underline: false,
-                strike: false,
-                bold: false,
-            });
-        }
-    }
-    if !box_mesh.is_empty() {
-        gp.add(Shape::mesh(box_mesh));
-    }
-
     // Glyphs are centred in their cells (line height, letter spacing).
     let y_text_off = (cell.y - font_row_h) / 2.0;
     let x_text_off = settings.letter_spacing / 2.0;
@@ -1294,20 +1378,61 @@ pub fn show(
         extra_letter_spacing: settings.letter_spacing,
         ..Default::default()
     };
-    for run in runs {
-        let line = Stroke::new(1.0, run.fg);
-        let format = TextFormat {
-            underline: if run.underline { line } else { Stroke::NONE },
-            strikethrough: if run.strike { line } else { Stroke::NONE },
-            ..text_format(run.fg, run.italic)
-        };
-        let job = LayoutJob::single_section(run.text, format);
-        let galley = gp.layout_job(job);
-        let pos = pos2(x_of(run.col) + x_text_off, y_of(run.row) + y_text_off);
-        if run.bold {
-            gp.galley(pos + vec2(1.0 / ppp, 0.0), galley.clone(), run.fg);
+    if !reused {
+        let shapes = &mut paint.shapes;
+        let mut box_mesh = Mesh::default();
+        for s in &specials {
+            let r = Rect::from_min_max(pos2(x_of(s.col), y_of(s.row)), pos2(x_of(s.col + 1), y_of(s.row + 1)));
+            if !boxdraw::draw(|part| paint.powerline.push(part), &mut box_mesh, s.c, r, s.fg, ppp) {
+                runs.push(TextRun {
+                    row: s.row,
+                    col: s.col,
+                    text: s.c.to_string(),
+                    pending_spaces: 0,
+                    cells: 1,
+                    fg: s.fg,
+                    italic: false,
+                    underline: false,
+                    strike: false,
+                    bold: false,
+                });
+            }
         }
-        gp.galley(pos, galley, run.fg);
+        if !box_mesh.is_empty() {
+            shapes.push(Shape::mesh(box_mesh));
+        }
+
+        // Take the font and paint-list locks once for the whole grid.
+        shapes.reserve(runs.len());
+        gp.fonts_mut(|fonts| {
+            for run in runs {
+                let line = Stroke::new(1.0, run.fg);
+                let format = TextFormat {
+                    underline: if run.underline { line } else { Stroke::NONE },
+                    strikethrough: if run.strike { line } else { Stroke::NONE },
+                    ..text_format(run.fg, run.italic)
+                };
+                let job = LayoutJob::single_section(run.text, format);
+                let galley = fonts.layout_job(job);
+                if galley.is_empty() {
+                    continue;
+                }
+                let pos = pos2(x_of(run.col) + x_text_off, y_of(run.row) + y_text_off);
+                if run.bold {
+                    shapes.push(Shape::galley(pos + vec2(1.0 / ppp, 0.0), galley.clone(), run.fg));
+                }
+                shapes.push(Shape::galley(pos, galley, run.fg));
+            }
+        });
+    }
+    // Powerline diagonals precede the box mesh and text in the paint list.
+    let diagonals = paint.powerline.iter().copied().map(boxdraw::Powerline::shape);
+    if paint.style.is_some() {
+        gp.extend(diagonals.chain(paint.shapes.iter().cloned()));
+    } else {
+        // Animated and changing frames cannot be reused. Hand their shapes
+        // to egui directly while retaining the vector capacity for next time.
+        gp.extend(diagonals.chain(paint.shapes.drain(..)));
     }
 
     // Cursor. A resting, fully shown block cursor with focus was drawn as an
@@ -1340,8 +1465,11 @@ pub fn show(
                             pos2(x_of(u.col), y_of(u.row)),
                             pos2(x_of(u.col + u.width), y_of(u.row + 1)),
                         );
-                        if boxdraw::is_special(u.c) && boxdraw::draw(&clip, &mut mesh, u.c, cell_r, glyph, ppp) {
-                            continue;
+                        if boxdraw::is_special(u.c) {
+                            let emit = |part: boxdraw::Powerline| { clip.add(part.shape()); };
+                            if boxdraw::draw(emit, &mut mesh, u.c, cell_r, glyph, ppp) {
+                                continue;
+                            }
                         }
                         let galley = clip.layout_job(LayoutJob::single_section(u.c.to_string(), text_format(glyph, u.italic)));
                         let pos = pos2(x_of(u.col) + x_text_off, y_of(u.row) + y_text_off);

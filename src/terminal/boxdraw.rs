@@ -1,7 +1,7 @@
 //! Pixel-exact drawing of box-drawing, block and powerline characters so that
 //! lines connect seamlessly between cells regardless of the font.
 
-use egui::{pos2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke};
+use egui::{pos2, Color32, Mesh, Pos2, Rect, Shape, Stroke};
 
 const NONE: u8 = 0;
 const LIGHT: u8 = 1;
@@ -133,17 +133,34 @@ pub fn is_special(c: char) -> bool {
     matches!(c as u32, 0x2500..=0x259F | 0xE0B0..=0xE0B3)
 }
 
+/// Keep the points inline until submission. An egui polygon owns its
+/// point vector, so caching the polygon itself would allocate on each clone.
+#[derive(Clone, Copy)]
+pub enum Powerline {
+    Triangle([Pos2; 3], Color32),
+    Edge([Pos2; 2], Stroke),
+}
+
+impl Powerline {
+    pub fn shape(self) -> Shape {
+        match self {
+            Self::Triangle(points, color) => Shape::convex_polygon(points.to_vec(), color, Stroke::NONE),
+            Self::Edge(points, stroke) => Shape::line_segment(points, stroke),
+        }
+    }
+}
+
 /// Draw `c` into the cell `rect`. Axis-aligned parts are appended to `mesh` as
 /// pixel-snapped, non-anti-aliased quads (so thin lines stay solid); the
-/// diagonal powerline glyphs are painted directly. Returns false if the
-/// character is not handled.
-pub fn draw(painter: &Painter, mesh: &mut Mesh, c: char, rect: Rect, color: Color32, ppp: f32) -> bool {
+/// diagonal Powerline glyphs emit separate shapes in draw order. Returns
+/// false if the character is not handled.
+pub fn draw(emit: impl FnMut(Powerline), mesh: &mut Mesh, c: char, rect: Rect, color: Color32, ppp: f32) -> bool {
     let px = PxCell::new(rect, ppp);
     if let Some(arms) = box_arms(c) {
         draw_lines(&px, mesh, arms, color);
         return true;
     }
-    draw_block(painter, mesh, &px, c, rect, color)
+    draw_block(emit, mesh, &px, c, rect, color)
 }
 
 /// A cell in physical pixels (edges rounded to whole pixels).
@@ -273,7 +290,7 @@ fn draw_lines(px: &PxCell, mesh: &mut Mesh, arms: [u8; 4], color: Color32) {
     }
 }
 
-fn draw_block(painter: &Painter, mesh: &mut Mesh, px: &PxCell, c: char, rect: Rect, color: Color32) -> bool {
+fn draw_block(emit: impl FnMut(Powerline), mesh: &mut Mesh, px: &PxCell, c: char, rect: Rect, color: Color32) -> bool {
     let (x0, y0, x1, y1) = (px.x0, px.y0, px.x1, px.y1);
     let w = x1 - x0;
     let h = y1 - y0;
@@ -297,33 +314,28 @@ fn draw_block(painter: &Painter, mesh: &mut Mesh, px: &PxCell, c: char, rect: Re
         '▗' => fill(mx, my, x1, y1, color),
         '▘' => fill(x0, y0, mx, my, color),
         '▝' => fill(mx, y0, x1, my, color),
-        _ => return draw_powerline(painter, c, rect, color),
+        _ => return draw_powerline(emit, c, rect, color),
     }
     true
 }
 
-fn draw_powerline(painter: &Painter, c: char, rect: Rect, color: Color32) -> bool {
-    let (x0, y0, x1, y1) = (rect.left(), rect.top(), rect.right(), rect.bottom());
-    match c {
-        '\u{E0B0}' => triangle(painter, [pos2(x0, y0), pos2(x1, (y0 + y1) / 2.0), pos2(x0, y1)], color),
-        '\u{E0B2}' => triangle(painter, [pos2(x1, y0), pos2(x0, (y0 + y1) / 2.0), pos2(x1, y1)], color),
-        '\u{E0B1}' => {
-            let s = Stroke::new(1.0, color);
-            painter.line_segment([pos2(x0, y0), pos2(x1, (y0 + y1) / 2.0)], s);
-            painter.line_segment([pos2(x1, (y0 + y1) / 2.0), pos2(x0, y1)], s);
-        }
-        '\u{E0B3}' => {
-            let s = Stroke::new(1.0, color);
-            painter.line_segment([pos2(x1, y0), pos2(x0, (y0 + y1) / 2.0)], s);
-            painter.line_segment([pos2(x0, (y0 + y1) / 2.0), pos2(x1, y1)], s);
-        }
+fn draw_powerline(mut emit: impl FnMut(Powerline), c: char, rect: Rect, color: Color32) -> bool {
+    let (base, tip) = match c {
+        '\u{E0B0}' | '\u{E0B1}' => (rect.left(), rect.right()),
+        '\u{E0B2}' | '\u{E0B3}' => (rect.right(), rect.left()),
         _ => return false,
+    };
+    let top = pos2(base, rect.top());
+    let mid = pos2(tip, (rect.top() + rect.bottom()) / 2.0);
+    let bottom = pos2(base, rect.bottom());
+    if matches!(c, '\u{E0B0}' | '\u{E0B2}') {
+        emit(Powerline::Triangle([top, mid, bottom], color));
+    } else {
+        let stroke = Stroke::new(1.0, color);
+        emit(Powerline::Edge([top, mid], stroke));
+        emit(Powerline::Edge([mid, bottom], stroke));
     }
     true
-}
-
-fn triangle(painter: &Painter, pts: [Pos2; 3], color: Color32) {
-    painter.add(Shape::convex_polygon(pts.to_vec(), color, Stroke::NONE));
 }
 
 #[cfg(test)]

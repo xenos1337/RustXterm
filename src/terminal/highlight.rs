@@ -423,8 +423,17 @@ fn keywords(row: &[char], words: &[(usize, usize)], spans: &mut Vec<Span>) {
 
 /// The longest keyword starting at word `w`: how many words it covers, and its kind.
 fn longest_match(row: &[char], words: &[(usize, usize)], w: usize) -> Option<(usize, Kind)> {
+    // Most words in terminal output cannot start a keyword. Avoid splitting
+    // every phrase and scanning its words for each such token.
+    let first = row[words[w].0].to_ascii_lowercase();
+    if !first.is_ascii_lowercase() {
+        return None;
+    }
     let mut best: Option<(usize, Kind)> = None;
     for &(keyword, kind) in KEYWORDS {
+        if keyword.as_bytes()[0] != first as u8 {
+            continue;
+        }
         let mut n = 0;
         let matched = keyword.split(' ').all(|part| {
             let Some(&(start, end)) = words.get(w + n) else { return false };
