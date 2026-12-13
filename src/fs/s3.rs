@@ -6,10 +6,12 @@
 
 use anyhow::{anyhow, bail, Context as _};
 use bytes::Bytes;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use reqwest::{Method, StatusCode};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -266,7 +268,13 @@ enum Payload {
     Empty,
     Bytes(Bytes),
     /// Like `Bytes`, but progress is counted as the body is sent.
-    Upload(Bytes, Progress),
+    Upload(Bytes, Progress, Arc<AtomicU64>),
+}
+
+impl Payload {
+    fn upload(data: Bytes, progress: &Progress) -> Self {
+        Self::Upload(data, progress.clone(), Arc::new(AtomicU64::new(0)))
+    }
 }
 
 struct Req<'a> {
@@ -319,6 +327,26 @@ fn dns_compatible(bucket: &str) -> bool {
     !bucket.is_empty()
         && !bucket.contains('.')
         && bucket.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+// Enqueueing a future does not poll it. Once a failure is observed, drain
+// existing requests without starting a PUT for the first time during cleanup.
+async fn queued_part(
+    first_failed: &AtomicU32,
+    progress: &Progress,
+    number: u32,
+    put: impl Future<Output = anyhow::Result<String>>,
+) -> Option<(u32, anyhow::Result<String>)> {
+    if first_failed.load(Ordering::Relaxed) != u32::MAX || progress.cancelled() {
+        return None;
+    }
+    // The serial path checks cancellation after each successful PUT and
+    // before starting the next read. Keep that boundary in part order,
+    // even when a later PUT has already failed.
+    let result = put.await
+        .and_then(|tag| progress.check().map(|()| tag))
+        .inspect_err(|_| { first_failed.fetch_min(number, Ordering::Relaxed); });
+    Some((number, result))
 }
 
 impl S3Fs {
@@ -387,7 +415,7 @@ impl S3Fs {
         let query = sigv4::canonical_query(&query);
         let payload_hash = match &req.payload {
             Payload::Empty => EMPTY_SHA256.to_owned(),
-            Payload::Bytes(b) | Payload::Upload(b, _) => sigv4::sha256_hex(b),
+            Payload::Bytes(b) | Payload::Upload(b, ..) => sigv4::sha256_hex(b),
         };
         let amz_date = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let mut headers = req.headers.clone();
@@ -424,16 +452,25 @@ impl S3Fs {
         match &req.payload {
             Payload::Empty => rb,
             Payload::Bytes(b) => rb.body(b.clone()),
-            Payload::Upload(b, progress) => {
-                let len = b.len();
-                let chunks: Vec<Bytes> = (0..len).step_by(64 * 1024).map(|i| b.slice(i..(i + 64 * 1024).min(len))).collect();
+            Payload::Upload(b, progress, sent) => {
+                let sent = sent.clone();
+                let data = b.clone();
+                let len = data.len();
+                let chunks = (0..len).step_by(64 * 1024);
                 let progress = progress.clone();
-                let stream = futures_util::stream::iter(chunks.into_iter().map(move |c| {
+                let stream = futures_util::stream::iter(chunks.map(move |start| {
                     if progress.cancelled() {
                         return Err(std::io::Error::other("cancelled"));
                     }
-                    progress.add(c.len() as u64);
-                    Ok(c)
+                    // Retries replay the body. Credit only newly sent bytes
+                    // without rewinding progress from other parts or files.
+                    let end = (start + 64 * 1024).min(len);
+                    let offset = end as u64;
+                    let previous = sent.fetch_max(offset, Ordering::Relaxed);
+                    if previous < offset {
+                        progress.add(offset - previous);
+                    }
+                    Ok(data.slice(start..end))
                 }));
                 rb.header("content-length", len.to_string()).body(reqwest::Body::wrap_stream(stream))
             }
@@ -444,23 +481,18 @@ impl S3Fs {
     /// another region is retried once against that region, and a request that hit
     /// a kept-alive connection the server had just closed is retried once.
     async fn send(&self, req: Req<'_>) -> anyhow::Result<reqwest::Response> {
+        self.send_with_retry(req, || true).await
+    }
+
+    async fn send_with_retry(&self, req: Req<'_>, can_retry: impl Fn() -> bool) -> anyhow::Result<reqwest::Response> {
+        let retry = || can_retry() && !matches!(&req.payload, Payload::Upload(_, p, _) if p.cancelled());
         let mut region = self.region_for(req.bucket);
-        let start = match &req.payload {
-            Payload::Upload(_, p) => Some(p.done.load(std::sync::atomic::Ordering::Relaxed)),
-            _ => None,
-        };
-        let rewind = || {
-            if let (Some(start), Payload::Upload(_, p)) = (start, &req.payload) {
-                p.done.store(start, std::sync::atomic::Ordering::Relaxed);
-            }
-        };
         let (mut region_retried, mut conn_retried) = (false, false);
         loop {
             let resp = match self.build(&req, &region).send().await {
                 Ok(resp) => resp,
-                Err(e) if !conn_retried && is_stale_connection(&e) => {
+                Err(e) if !conn_retried && is_stale_connection(&e) && retry() => {
                     conn_retried = true;
-                    rewind();
                     continue;
                 }
                 Err(e) => return Err(describe_reqwest(e)),
@@ -479,11 +511,11 @@ impl S3Fs {
             let new_region = header_region.or_else(|| err.as_ref().and_then(|e| e.region.clone()));
             if let (false, Some(bucket), Some(r)) = (region_retried, req.bucket, new_region.filter(|r| *r != region))
                 && matches!(status.as_u16(), 301 | 307 | 400)
+                && retry()
             {
                 self.bucket_regions.lock().insert(bucket.to_owned(), r.clone());
                 region = r;
                 region_retried = true;
-                rewind();
                 continue;
             }
             return Err(s3_error(status, err, &req));
@@ -521,11 +553,20 @@ impl S3Fs {
 
     async fn put_bytes(&self, bucket: &str, key: &str, data: Bytes, progress: Option<&Progress>) -> anyhow::Result<()> {
         let payload = match progress {
-            Some(p) => Payload::Upload(data, p.clone()),
+            Some(p) => Payload::upload(data, p),
             None => Payload::Bytes(data),
         };
         self.send(Req::new(Method::PUT, Some(bucket), key).body(payload)).await?;
         Ok(())
+    }
+
+    async fn upload_part(&self, req: Req<'_>, number: u32, first_failed: &AtomicU32) -> anyhow::Result<String> {
+        // Drain requests already in flight but never replay a part after
+        // an earlier failure. Earlier parts can still determine the error.
+        let response = self.send_with_retry(req, || number < first_failed.load(Ordering::Relaxed)).await?;
+        let etag = response.headers().get("etag").and_then(|v| v.to_str().ok())
+            .with_context(|| format!("S3 did not return an ETag for part {number}"))?;
+        Ok(etag.to_owned())
     }
 
     async fn multipart_upload(&self, bucket: &str, key: &str, src: DynRead<'_>, size: u64, progress: &Progress) -> anyhow::Result<()> {
@@ -542,40 +583,84 @@ impl S3Fs {
             .ok_or_else(|| anyhow!("S3 did not return an upload id"))?
             .to_owned();
         let result: anyhow::Result<()> = async {
+            // Keep at most two standard parts in flight per object. For
+            // unusually large objects avoid multiplying the bigger part size.
+            let depth = (2 * PART_SIZE / part_size).max(1) as usize;
+            let first_failed = AtomicU32::new(u32::MAX);
+            let mut pending = FuturesUnordered::new();
             let mut etags = Vec::new();
-            let mut buf = vec![0u8; part_size as usize];
-            for number in 1u32.. {
-                let mut filled = 0;
-                while filled < buf.len() {
-                    progress.check()?;
-                    let n = src.read(&mut buf[filled..]).await?;
-                    if n == 0 {
+            let mut part_error = None;
+            let mut record = |part: Option<(u32, anyhow::Result<String>)>| {
+                let Some((number, result)) = part else { return false };
+                match result {
+                    Ok(tag) => etags.push((number, tag)),
+                    Err(e) if part_error.as_ref().is_none_or(|(n, _)| number < *n) => part_error = Some((number, e)),
+                    Err(_) => (),
+                }
+                part_error.is_none()
+            };
+            let mut number = 1u32;
+            let source: anyhow::Result<()> = async {
+                'parts: loop {
+                    if pending.len() == depth && !record(pending.next().await.unwrap()) {
                         break;
                     }
-                    filled += n;
+                    progress.check()?;
+                    let mut buf = vec![0u8; part_size as usize];
+                    let mut filled = 0;
+                    while filled < buf.len() {
+                        progress.check()?;
+                        // Start earlier PUTs even when the source blocks. Handle
+                        // a ready failure before admitting another part.
+                        tokio::select! {
+                            biased;
+                            Some(part) = pending.next(), if !pending.is_empty() => {
+                                if !record(part) {
+                                    break 'parts;
+                                }
+                            }
+                            read = src.read(&mut buf[filled..]) => {
+                                let n = read?;
+                                progress.check()?;
+                                if n == 0 {
+                                    break;
+                                }
+                                filled += n;
+                            }
+                        }
+                    }
+                    if filled == 0 && number > 1 {
+                        break;
+                    }
+                    buf.truncate(filled);
+                    let req = Req::new(Method::PUT, Some(bucket), key)
+                        .query("partNumber", number.to_string())
+                        .query("uploadId", upload_id.clone())
+                        .body(Payload::upload(Bytes::from(buf), progress));
+                    progress.check()?;
+                    let put = self.upload_part(req, number, &first_failed);
+                    pending.push(queued_part(&first_failed, progress, number, put));
+                    number += 1;
+                    if filled < part_size as usize {
+                        break;
+                    }
                 }
-                if filled == 0 && number > 1 {
-                    break;
-                }
-                let resp = self
-                    .send(
-                        Req::new(Method::PUT, Some(bucket), key)
-                            .query("partNumber", number.to_string())
-                            .query("uploadId", upload_id.clone())
-                            .body(Payload::Upload(Bytes::copy_from_slice(&buf[..filled]), progress.clone())),
-                    )
-                    .await?;
-                let etag = resp
-                    .headers()
-                    .get("etag")
-                    .and_then(|v| v.to_str().ok())
-                    .ok_or_else(|| anyhow!("S3 did not return an ETag for part {number}"))?
-                    .to_owned();
-                etags.push((number, etag));
-                if filled < buf.len() {
-                    break;
-                }
+                Ok(())
+            }.await;
+            if source.is_err() {
+                first_failed.fetch_min(number, Ordering::Relaxed);
             }
+            // Drain every submitted PUT before aborting. The lowest numbered
+            // failing part precedes any read error from a later part.
+            while let Some(part) = pending.next().await {
+                record(part);
+            }
+            if let Some((_, error)) = part_error {
+                return Err(error);
+            }
+            source?;
+            progress.check()?;
+            etags.sort_unstable_by_key(|(n, _)| *n);
             let mut body = String::from("<CompleteMultipartUpload>");
             for (n, etag) in &etags {
                 body.push_str(&format!(
