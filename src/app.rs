@@ -956,8 +956,7 @@ impl RustXtermApp {
                     ctx.request_repaint_after(wait);
                 }
                 // OSC 52 clipboard writes from remote programs.
-                let clip = t.terminal.events.lock().clipboard.take();
-                if let Some(text) = clip {
+                if let Some(text) = t.terminal.take_clipboard_write() {
                     self.clipboard.set(&text);
                 }
             }
@@ -981,6 +980,11 @@ impl RustXtermApp {
             let pending = tab.term()?.status.lock().question.take()?;
             Some((tab.id, pending))
         });
+        let asked = asked.or_else(|| self.tabs.iter().find_map(|tab| {
+            let t = tab.term()?;
+            let pending = t.terminal.take_clipboard_question(|| t.session.display_name())?;
+            Some((tab.id, pending))
+        }));
         let Some((tab_id, pending)) = asked else { return };
         if pending.abandoned() {
             return;
