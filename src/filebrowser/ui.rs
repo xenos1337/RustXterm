@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::{Dialog, FileBrowser, SortKey};
+use super::{Dialog, FileBrowser, SortKey, preview};
 use crate::fs::{self, Entry, RemoteFs};
 use crate::icons::{self, Icon};
 use crate::motion;
@@ -199,6 +199,15 @@ impl FileBrowser {
         let ctx = ui.ctx().clone();
         self.remote_monitoring_toggled = false;
         self.poll(&ctx);
+        if let Some(id) = self.drag_id {
+            if let Some(t) = self.transfers.iter().find(|t| t.id == id && !t.finished.load(Ordering::Acquire)) {
+                if self.dialog.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                    t.progress.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                self.drag_id = None;
+            }
+        }
 
         let Some(fs) = self.fs.clone() else {
             self.placeholder(ui, compact);
@@ -269,7 +278,8 @@ impl FileBrowser {
                 let h = self.home.clone();
                 self.navigate(h, ctx);
             }
-            if icon_button(ui, Icon::Download, "Download selected files", any, false)
+            let tip = "Download selection\nYou can also drag files and folders to your file manager.";
+            if icon_button(ui, Icon::Download, tip, any, false)
                 && let Some(dest) = rfd::FileDialog::new().set_title("Download to").pick_folder()
             {
                 let names = self.selected_names();
@@ -596,7 +606,7 @@ impl FileBrowser {
         // Drag & drop upload; the drop target highlight fades.
         let drop_rect = ui.available_rect_before_wrap();
         let (hovering_files, dropped) = ui.input(|i| {
-            let over = i.pointer.latest_pos().is_none_or(|p| drop_rect.contains(p));
+            let over = self.dialog.is_none() && i.pointer.latest_pos().is_none_or(|p| drop_rect.contains(p));
             (
                 over && !i.raw.hovered_files.is_empty(),
                 if over {
@@ -622,6 +632,8 @@ impl FileBrowser {
 
         let mut navigate_to: Option<String> = None;
         let mut open_file: Option<String> = None;
+        let mut edit_file: Option<String> = None;
+        let mut drag_row = None;
         let mut new_sort: Option<SortKey> = None;
         let mut ctx_download: Option<Vec<String>> = None;
         let mut copy_text: Option<String> = None;
@@ -648,7 +660,7 @@ impl FileBrowser {
             .id_salt("fb-table")
             .striped(false)
             .resizable(!compact)
-            .sense(Sense::click())
+            .sense(Sense::click_and_drag())
             .auto_shrink([false, true])
             .max_scroll_height(f32::INFINITY)
             .cell_margin(Margin::symmetric(PAD_X as i8, 0))
@@ -724,14 +736,24 @@ impl FileBrowser {
                     }
                     let e = &visible[idx - offset];
                     let selected = self.selected.contains(&e.name);
+                    let image = preview::is_image(e);
+                    let mut preview_icon = Rect::NOTHING;
                     for c in &cols {
                         row.col(|ui| match c {
                             Col::Name => {
                                 row_bg(ui, table_id.with(("row", &e.name)), selected);
-                                let (r, _) = ui.allocate_exact_size(vec2(ROW_ICON, ROW_ICON), Sense::hover());
+                                let (r, icon) = ui.allocate_exact_size(vec2(ROW_ICON, ROW_ICON), Sense::hover());
                                 let hidden = is_hidden(e);
-                                let tint = if hidden { theme::TEXT_MUTED() } else { theme::TEXT_DIM() };
-                                icons::paint_tinted(ui.painter(), if e.is_dir { Icon::Folder } else { Icon::FileGeneric }, r, tint);
+                                let mut tint = if hidden { theme::TEXT_MUTED() } else { theme::TEXT_DIM() };
+                                let glyph = if e.is_dir { Icon::Folder } else if image { Icon::FileImage } else { Icon::FileGeneric };
+                                if image {
+                                    preview_icon = r;
+                                    if icon.hovered() {
+                                        tint = theme::ACCENT();
+                                    }
+                                    icon.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Preview image (Space)");
+                                }
+                                icons::paint_tinted(ui.painter(), glyph, r, tint);
                                 if e.is_link {
                                     // Link badge: a small accent dot on the icon.
                                     ui.painter().circle(
@@ -768,6 +790,9 @@ impl FileBrowser {
                         });
                     }
                     let resp = row.response();
+                    if resp.drag_started_by(egui::PointerButton::Primary) && self.dialog.is_none() {
+                        drag_row = Some(idx - offset);
+                    }
                     if resp.clicked() || resp.secondary_clicked() {
                         take_focus = true;
                     }
@@ -788,6 +813,9 @@ impl FileBrowser {
                         } else {
                             self.selected.clear();
                             self.selected.insert(e.name.clone());
+                            if resp.interact_pointer_pos().is_some_and(|p| preview_icon.contains(p)) {
+                                open_file = Some(e.name.clone());
+                            }
                         }
                         if !modifiers.shift {
                             self.anchor = Some(e.name.clone());
@@ -813,9 +841,15 @@ impl FileBrowser {
                                 navigate_to = Some(fs::join(&self.cwd, &name));
                                 ui.close();
                             }
-                        } else if ui.button("Open / edit").clicked() {
-                            open_file = Some(name.clone());
-                            ui.close();
+                        } else {
+                            if image && ui.button("Preview image").clicked() {
+                                open_file = Some(name.clone());
+                                ui.close();
+                            }
+                            if ui.button("Open / edit").clicked() {
+                                edit_file = Some(name.clone());
+                                ui.close();
+                            }
                         }
                         if ui.button("Download…").clicked() {
                             ctx_download = Some(self.selected.iter().cloned().collect());
@@ -910,6 +944,10 @@ impl FileBrowser {
             );
         }
 
+        if let Some(index) = drag_row {
+            self.drag_out(&visible, index, ctx);
+            take_focus = true;
+        }
         if take_focus {
             // Keys now go to the file list, not to a terminal.
             ctx.memory_mut(|m| {
@@ -928,6 +966,13 @@ impl FileBrowser {
             self.navigate(p, ctx);
         }
         if let Some(name) = open_file {
+            if let Some(viewer) = preview::Preview::new(fs, &self.cwd, &visible, &name, ctx) {
+                self.dialog = Some(Dialog::Preview(Box::new(viewer)));
+            } else {
+                edit_file = Some(name);
+            }
+        }
+        if let Some(name) = edit_file {
             self.open_remote_file(name, ctx);
         }
         if let Some(names) = ctx_download
@@ -957,9 +1002,10 @@ impl FileBrowser {
         if !over {
             return;
         }
-        let (enter, back, delete, f2, f5, all) = ui.input_mut(|i| {
+        let (enter, space, back, delete, f2, f5, all) = ui.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Enter),
+                i.consume_key(Modifiers::NONE, Key::Space),
                 i.consume_key(Modifiers::NONE, Key::Backspace),
                 i.consume_key(Modifiers::NONE, Key::Delete),
                 i.consume_key(Modifiers::NONE, Key::F2),
@@ -982,8 +1028,9 @@ impl FileBrowser {
         if f2 && self.selected.len() == 1 && let Some(n) = self.selected.iter().next().cloned() {
             self.dialog = Some(Dialog::Rename { from: n.clone(), to: n });
         }
-        if enter && self.selected.len() == 1
-            && let Some(e) = self.selected.iter().next().and_then(|n| self.entries.iter().find(|e| &e.name == n))
+        if (enter || space) && self.selected.len() == 1
+            && let Some(e) = self.selected.iter().next().and_then(|n| visible.iter().find(|e| &e.name == n))
+            && (enter || preview::is_image(e))
         {
             if e.is_dir {
                 *navigate_to = Some(fs::join(&self.cwd, &e.name));
@@ -1001,6 +1048,7 @@ impl FileBrowser {
         // `Some(true)`: confirmed, `Some(false)`: cancelled, `None`: still open.
         let answer = match &mut self.dialog {
             None => return,
+            Some(Dialog::Preview(viewer)) => viewer.show(ctx).then_some(false),
             Some(Dialog::NewFolder(name)) => {
                 let answer = modal::prompt(ctx, "fb-new-folder", "New folder", "Folder name", name, "Create");
                 if answer == Some(true) && !name.trim().is_empty() {
@@ -1079,7 +1127,7 @@ impl FileBrowser {
         }
     }
 
-    /// One of the browser's dialogs (new folder, rename, delete) is open.
+    /// One of the browser's dialogs is open.
     pub fn dialog_open(&self) -> bool {
         self.dialog.is_some()
     }

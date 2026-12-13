@@ -1,7 +1,9 @@
 //! Graphical file browser (MobaXterm's "Sftp" side panel and the file-browser
 //! tabs) over any [`RemoteFs`]: SFTP, FTP/FTPS, S3-compatible storage and local folders.
 
+pub(crate) mod drag;
 mod folder;
+mod preview;
 mod transfer;
 mod ui;
 
@@ -23,6 +25,7 @@ enum Event {
     NavError { seq: u64, msg: String },
     Error(String),
     Info(String),
+    DragCancelled(u64),
     Refresh,
     LocalEdited { local: PathBuf, remote: String },
 }
@@ -53,6 +56,7 @@ impl Transfer {
 }
 
 enum Dialog {
+    Preview(Box<preview::Preview>),
     NewFolder(String),
     NewFile(String),
     Rename { from: String, to: String },
@@ -95,6 +99,7 @@ pub struct FileBrowser {
     tx: Sender<Event>,
     rx: Receiver<Event>,
     transfers: Vec<Transfer>,
+    drag_id: Option<u64>,
     dialog: Option<Dialog>,
     sort: (SortKey, bool),
     edited: Vec<(PathBuf, String)>,
@@ -134,6 +139,7 @@ impl Default for FileBrowser {
             tx,
             rx,
             transfers: Vec::new(),
+            drag_id: None,
             dialog: None,
             sort: (SortKey::Name, true),
             edited: Vec::new(),
@@ -198,6 +204,7 @@ impl FileBrowser {
             return;
         }
         self.generation = generation;
+        self.close_preview();
         self.fs = fs;
         self.entries.clear();
         self.selected.clear();
@@ -582,6 +589,7 @@ impl FileBrowser {
                         self.listing_gen += 1;
                     }
                     if path != self.cwd {
+                        self.close_preview();
                         self.selected.clear();
                         self.filter.clear();
                     }
@@ -614,6 +622,9 @@ impl FileBrowser {
                 }
                 Event::Error(e) => self.error = Some(e),
                 Event::Info(msg) => self.info = Some((msg, Instant::now())),
+                // A failed download can cause the native target to cancel.
+                // Keep the original error visible in that case.
+                Event::DragCancelled(id) => self.transfers.retain(|t| t.id != id || t.error.lock().is_some()),
                 Event::Refresh => self.refresh(ctx),
                 Event::LocalEdited { local, remote } => {
                     if !self.edited.iter().any(|(l, _)| l == &local) {
@@ -642,7 +653,7 @@ impl FileBrowser {
             // Wake up once, when the next finished transfer starts fading out.
             ctx.request_repaint_after(wait);
         }
-        if self.hint_pending && self.follow_terminal_folder && self.fs.is_some() {
+        if self.hint_pending && self.follow_terminal_folder && self.fs.is_some() && self.dialog.is_none() {
             self.hint_pending = false;
             if let Some(hint) = self.terminal_hint.clone() {
                 let target = self.expand_home(&hint);
@@ -650,6 +661,12 @@ impl FileBrowser {
                     self.navigate(target, ctx);
                 }
             }
+        }
+    }
+
+    fn close_preview(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Preview(_))) {
+            self.dialog = None;
         }
     }
 

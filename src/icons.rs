@@ -54,6 +54,7 @@ pub enum Icon {
     FolderOpen,
     // File browser
     FileGeneric,
+    FileImage,
     ParentDir,
     Home,
     Refresh,
@@ -125,6 +126,7 @@ icon_assets! {
     Folder => "folder",
     FolderOpen => "folder_open",
     FileGeneric => "file_generic",
+    FileImage => "file_image",
     ParentDir => "parent_dir",
     Home => "home",
     Refresh => "refresh",
@@ -708,7 +710,7 @@ mod tests {
         for (i, &icon) in Icon::ALL.iter().enumerate() {
             assert_eq!(icon as usize, i, "{icon:?} is out of order in icon_assets!");
         }
-        assert_eq!(Icon::ALL.len(), 42);
+        assert_eq!(Icon::ALL.len(), 43);
     }
 
     #[test]

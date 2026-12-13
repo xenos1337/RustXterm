@@ -245,6 +245,8 @@ pub struct RustXtermApp {
 impl RustXtermApp {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, args: Vec<String>) -> Self {
         let ctx = &cc.egui_ctx;
+        #[cfg(all(unix, not(target_os = "macos")))]
+        crate::filebrowser::drag::install(cc);
         crate::motion::set_reduced_motion(settings.reduce_motion);
         let mut settings = settings;
         Self::apply_appearance(ctx, &mut settings);
@@ -639,10 +641,7 @@ impl RustXtermApp {
             },
             _ => {
                 // File-browser sessions: the browser fills the tab, a small log terminal below.
-                let sftp_only = matches!(
-                    session.kind,
-                    SessionKind::Sftp(_) | SessionKind::Ftp(_) | SessionKind::S3(_) | SessionKind::File(_)
-                );
+                let sftp_only = session.presentation() == crate::session::Presentation::FileBrowser;
                 let mut terminal = Terminal::new(ctx, &self.settings);
                 if let Some((cols, rows)) = self.last_term_size && !sftp_only {
                     terminal.resize(cols, rows, 8.0, 16.0);
@@ -1088,6 +1087,8 @@ impl RustXtermApp {
 impl eframe::App for RustXtermApp {
     /// Runs every frame, also while the window is minimized or hidden (when `ui` is not called).
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        crate::filebrowser::drag::poll(ctx);
         self.handle_close_request(ctx);
     }
 
@@ -1127,6 +1128,8 @@ impl eframe::App for RustXtermApp {
     }
 
     fn on_exit(&mut self) {
+        #[cfg(all(unix, not(target_os = "macos")))]
+        crate::filebrowser::drag::shutdown();
         if !self.allow_close {
             self.save_on_exit();
         }

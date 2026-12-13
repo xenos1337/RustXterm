@@ -214,10 +214,7 @@ impl RustXtermApp {
             Command::ZoomIn => self.zoom_active(1),
             Command::ZoomOut => self.zoom_active(-1),
             Command::ZoomReset => self.zoom_reset(),
-            Command::ToggleSidebar => {
-                self.settings.show_sidebar = !self.settings.show_sidebar;
-                self.mark_settings_dirty();
-            }
+            Command::ToggleSidebar => self.toggle_sidebar(),
             Command::Fullscreen => {
                 self.fullscreen = !self.fullscreen;
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));

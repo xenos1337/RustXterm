@@ -183,16 +183,17 @@ impl RustXtermApp {
     }
 
     pub(super) fn view_menu(&mut self, ui: &mut Ui) {
-        if crate::ui_kit::checkbox(ui, &mut self.settings.show_sidebar, "Show side panel").changed() {
-            self.mark_settings_dirty();
+        let mut open = self.sidebar_open();
+        if crate::ui_kit::checkbox(ui, &mut open, "Show side panel").changed() {
+            self.toggle_sidebar();
         }
-        let sessions = self.settings.show_sidebar && self.sidebar == SidebarTab::Sessions;
+        let sessions = open && self.sidebar == SidebarTab::Sessions;
         if crate::ui_kit::radio(ui, sessions, "Sessions").clicked() {
             self.show_sidebar_tab(SidebarTab::Sessions);
             ui.close();
         }
-        let files = self.settings.show_sidebar && self.sidebar == SidebarTab::Sftp;
-        if crate::ui_kit::radio(ui, files, "Files (SFTP)").clicked() {
+        let files = open && self.sidebar == SidebarTab::Sftp;
+        if self.sidebar_available(SidebarTab::Sftp) && crate::ui_kit::radio(ui, files, "Files (SFTP)").clicked() {
             self.show_sidebar_tab(SidebarTab::Sftp);
             ui.close();
         }
