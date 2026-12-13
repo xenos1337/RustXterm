@@ -6,7 +6,7 @@ use egui::{pos2, vec2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use super::modal;
 use super::widgets;
 use crate::config::{
-    CursorStyleSetting, DefaultShell, HighlightRules, HostKeyPolicy, Palette, PasswordPolicy, RemoteClipboard, Settings,
+    CursorStyleSetting, DefaultShell, HighlightRules, HostKeyPolicy, Palette, PasswordPolicy, RemoteClipboard, Settings, SshProtection,
 };
 use crate::fonts;
 use crate::icons::Icon;
@@ -190,6 +190,17 @@ impl SettingsDialog {
 
             ui.label("On start");
             ui_kit::switch(ui, &mut s.restore_sessions_on_start, "Reopen the saved sessions that were open at exit");
+            ui.end_row();
+
+            ui.label("Post-quantum TLS");
+            ui.vertical(|ui| {
+                ui_kit::switch(ui, &mut s.require_hybrid_tls, "Require hybrid TLS for FTPS, S3 and updates");
+                hint(ui, if s.require_hybrid_tls {
+                    "TLS 1.3 with X25519MLKEM768 only. Blocks plain FTP and HTTP."
+                } else {
+                    "Prefer X25519MLKEM768. Allow classical fallback."
+                });
+            });
             ui.end_row();
 
             ui.label("Updates");
@@ -628,6 +639,22 @@ impl SettingsDialog {
                     (PasswordPolicy::Never, "Never"),
                 ],
             );
+            ui.end_row();
+
+            ui.label("Post-quantum SSH");
+            ui.vertical(|ui| {
+                ui_kit::segmented(ui, "ssh-protection", &mut s.ssh_protection, &[
+                    (SshProtection::PreferHybrid, "Prefer hybrid"),
+                    (SshProtection::RequireHybrid, "Require hybrid"),
+                    (SshProtection::RequireComposite, "Hybrid + ML-DSA"),
+                ]);
+                hint(ui, match s.ssh_protection {
+                    SshProtection::PreferHybrid => "Prefer hybrid key exchange. Allow classical fallback.",
+                    SshProtection::RequireHybrid => "Require hybrid key exchange and 256-bit AEAD encryption.",
+                    SshProtection::RequireComposite => "Also require an ML-DSA composite server key on every hop.",
+                });
+                hint(ui, "Applies to new SSH and SFTP connections, including jump hosts.");
+            });
             ui.end_row();
 
             ui.label("Unknown host keys");

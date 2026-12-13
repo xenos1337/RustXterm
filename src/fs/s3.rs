@@ -28,6 +28,7 @@ const MAX_LIST_PAGES: usize = 100;
 pub struct S3Config {
     /// `https://host[:port]`.
     pub endpoint: String,
+    pub require_hybrid_tls: bool,
     pub region: String,
     pub access_key: String,
     pub secret_key: String,
@@ -352,10 +353,11 @@ async fn queued_part(
 impl S3Fs {
     pub fn new(cfg: S3Config) -> anyhow::Result<Self> {
         let endpoint = parse_endpoint(&cfg.endpoint)?;
-        let (tls_config, verifier) = tls::client_config(&endpoint.host, endpoint.port.unwrap_or(443))?;
-        let mut tls_config = (*tls_config).clone();
+        let (tls_config, verifier) = tls::client_config(&endpoint.host, endpoint.port.unwrap_or(443), cfg.require_hybrid_tls)?;
+        let mut tls_config = Arc::unwrap_or_clone(tls_config);
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let client = reqwest::Client::builder()
+            .https_only(cfg.require_hybrid_tls)
             .tls_backend_preconfigured(tls_config)
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(120))
@@ -1036,6 +1038,7 @@ mod tests {
                 secret_key: "SK".into(),
                 bucket: String::new(),
                 path_style,
+                require_hybrid_tls: false,
                 aws: true,
             })
             .unwrap()

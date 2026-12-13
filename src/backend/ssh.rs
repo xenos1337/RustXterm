@@ -17,7 +17,7 @@ use tokio::sync::watch;
 
 use super::monitor::{MonitorParser, SCRIPT};
 use super::{feature, finish, session_header, set_connected, Answer, ConnState, Question, SharedStatus};
-use crate::config::{HostKeyPolicy, PasswordPolicy, Settings};
+use crate::config::{HostKeyPolicy, PasswordPolicy, Settings, SshProtection};
 use crate::secrets;
 use crate::session::{PortForward, SshParams};
 use crate::terminal::{BackendCmd, Feeder};
@@ -33,6 +33,7 @@ pub struct SshOptions {
     pub use_agent: bool,
     pub try_default_keys: bool,
     pub host_key_policy: HostKeyPolicy,
+    pub protection: SshProtection,
     pub password_policy: PasswordPolicy,
     pub x11_display: String,
     pub monitoring: bool,
@@ -51,6 +52,7 @@ impl SshOptions {
             use_agent: settings.ssh_use_agent,
             try_default_keys: settings.ssh_try_default_keys,
             host_key_policy: settings.host_key_policy,
+            protection: settings.ssh_protection,
             password_policy: settings.password_policy,
             x11_display: settings.effective_x11_display(),
             monitoring: settings.ssh_remote_monitoring && open_shell,
@@ -385,7 +387,15 @@ struct X11Forward {
     local_cookie: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum Hop {
+    Gateway,
+    Destination,
+}
+
 struct ClientHandler {
+    hop: Hop,
+    protection: SshProtection,
     host: String,
     port: u16,
     policy: HostKeyPolicy,
@@ -399,6 +409,9 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(&mut self, server_public_key: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let key = server_public_key.public_key();
+        if self.protection == SshProtection::RequireComposite && !composite(&key.algorithm()) {
+            bail!("SSH requires an ML-DSA composite host key");
+        }
         Ok(verify_host_key(&self.host, self.port, &key, self.policy, &self.prompter).await)
     }
 
@@ -413,6 +426,22 @@ impl client::Handler for ClientHandler {
         names: &russh::Names,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        // russh calls this on the initial exchange and every rekey.
+        // Publish only the public algorithm names, separately for each leg.
+        let kind = if Preferred::POST_QUANTUM.kex.contains(&names.kex) { "Hybrid" } else { "Classical" };
+        let details = format!(
+            "{kind} key exchange · {}\nHost signature · {}\nCiphers · {} / {}",
+            names.kex.as_ref(), names.key.as_str(), names.client_cipher.as_ref(), names.server_cipher.as_ref()
+        );
+        {
+            let mut status = self.prompter.status.lock();
+            if !matches!(status.state, ConnState::Disconnected(_)) {
+                match self.hop {
+                    Hop::Gateway => status.ssh_gateway = Some(details),
+                    Hop::Destination => status.ssh_destination = Some(details),
+                }
+            }
+        }
         // Like PuTTY: say so when the server only offers weak algorithms (once per connection).
         if !self.warned_weak {
             let weak = weak_algorithms(names);
@@ -596,10 +625,10 @@ const KEX_ORDER: &[russh::kex::Name] = &[
     russh::kex::MLKEM768X25519_SHA256,
     russh::kex::SNTRUP761X25519_SHA512,
     russh::kex::SNTRUP761X25519_SHA512_OPENSSH,
-    russh::kex::CURVE25519,
-    russh::kex::CURVE25519_PRE_RFC_8731,
     russh::kex::MLKEM768NISTP256_SHA256,
     russh::kex::MLKEM1024NISTP384_SHA384,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
     russh::kex::ECDH_SHA2_NISTP256,
     russh::kex::ECDH_SHA2_NISTP384,
     russh::kex::ECDH_SHA2_NISTP521,
@@ -643,20 +672,34 @@ const MAC_ORDER: &[russh::mac::Name] = &[
     russh::mac::HMAC_SHA1,
 ];
 
-/// Algorithm preferences accepting everything russh can do (PuTTY/MobaXterm
-/// style). Negotiation picks the first algorithm of *our* list that the server
-/// supports, so modern servers still get modern algorithms.
-fn compatible_preferences(compression: bool) -> Preferred {
-    let mut key = Preferred::DEFAULT.key.to_vec();
-    if !key.contains(&keys::Algorithm::Dsa) {
-        key.push(keys::Algorithm::Dsa);
-    }
-    let mut preferred = Preferred {
-        kex: Cow::Borrowed(KEX_ORDER),
-        key: Cow::Owned(key),
-        cipher: Cow::Borrowed(CIPHER_ORDER),
-        mac: Cow::Borrowed(MAC_ORDER),
-        ..Preferred::default()
+fn composite(key: &keys::Algorithm) -> bool {
+    matches!(key, keys::Algorithm::MlDsa44Ed25519 | keys::Algorithm::MlDsa87P384)
+}
+
+fn preferences(mode: SshProtection, compression: bool) -> Preferred {
+    let mut preferred = if mode == SshProtection::PreferHybrid {
+        // Keep legacy servers usable only when fallback is permitted.
+        let mut key = Preferred::DEFAULT.key.to_vec();
+        if !key.contains(&keys::Algorithm::Dsa) {
+            key.push(keys::Algorithm::Dsa);
+        }
+        Preferred {
+            kex: Cow::Borrowed(KEX_ORDER),
+            key: Cow::Owned(key),
+            cipher: Cow::Borrowed(CIPHER_ORDER),
+            mac: Cow::Borrowed(MAC_ORDER),
+            ..Preferred::default()
+        }
+    } else {
+        // Restrict the proposal itself, before host trust and authentication.
+        // POST_QUANTUM retains the SSH negotiation extension markers.
+        let mut strict = Preferred::POST_QUANTUM;
+        strict.cipher = Cow::Borrowed(&[russh::cipher::CHACHA20_POLY1305, russh::cipher::AES_256_GCM]);
+        strict.key.to_mut().retain(|key| match mode {
+            SshProtection::RequireComposite => composite(key),
+            _ => !matches!(key, keys::Algorithm::Dsa | keys::Algorithm::Rsa { hash: None }),
+        });
+        strict
     };
     if compression {
         preferred.compression = Cow::Borrowed(&[
@@ -698,7 +741,7 @@ fn weak_algorithms(names: &russh::Names) -> Vec<String> {
 }
 
 fn client_config(opts: &SshOptions) -> Arc<client::Config> {
-    let preferred = compatible_preferences(opts.params.compression);
+    let preferred = preferences(opts.protection, opts.params.compression);
     Arc::new(client::Config {
         // russh replenishes channel credit below half the receive window.
         // Leave a round trip of data in flight while the adjustment travels.
@@ -722,6 +765,7 @@ async fn tcp_connect(host: &str, port: u16, timeout_secs: u64) -> anyhow::Result
 
 async fn handshake<S>(
     stream: S,
+    hop: Hop,
     host: &str,
     port: u16,
     opts: &SshOptions,
@@ -732,6 +776,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let handler = ClientHandler {
+        hop,
+        protection: opts.protection,
         host: host.to_owned(),
         port,
         policy: opts.host_key_policy,
@@ -744,8 +790,20 @@ where
     match tokio::time::timeout(Duration::from_secs(180), fut).await {
         Err(_) => bail!("SSH handshake with {host}:{port} timed out"),
         Ok(Err(e)) => {
-            if matches!(e.downcast_ref::<russh::Error>(), Some(russh::Error::UnknownKey)) {
-                bail!("Host key verification failed for {}", host_label(host, port));
+            use russh::{AlgorithmKind, Error};
+            let requirement = match e.downcast_ref::<Error>() {
+                Some(Error::UnknownKey) => bail!("Host key verification failed for {}", host_label(host, port)),
+                Some(Error::NoCommonAlgo { kind, .. }) if opts.protection != SshProtection::PreferHybrid => match kind {
+                    AlgorithmKind::Kex => Some("a hybrid key exchange"),
+                    AlgorithmKind::Key if opts.protection == SshProtection::RequireComposite => Some("an ML-DSA composite host key"),
+                    AlgorithmKind::Key => Some("a compatible host signature"),
+                    AlgorithmKind::Cipher => Some("a 256-bit AEAD cipher"),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(need) = requirement {
+                bail!("SSH connection to {host}:{port} refused. This SSH policy requires {need}.");
             }
             Err(e.context(format!("SSH connection to {host}:{port} failed")))
         }
@@ -1412,7 +1470,7 @@ async fn run(opts: SshOptions, prompter: Arc<Prompter>, status: SharedStatus, fe
         let jport = p.jump.port;
         prompter.print(&format!("\x1b[2mConnecting to SSH gateway {jhost}:{jport} ...\x1b[0m\r\n"));
         let tcp = tcp_connect(&jhost, jport, opts.connect_timeout_secs).await?;
-        let mut gw = handshake(tcp, &jhost, jport, &opts, &prompter, None).await?;
+        let mut gw = handshake(tcp, Hop::Gateway, &jhost, jport, &opts, &prompter, None).await?;
         let mut juser = p.jump.username.trim().to_owned();
         if juser.is_empty() {
             juser = if user.is_empty() { read_username(&prompter).await? } else { user.clone() };
@@ -1442,11 +1500,11 @@ async fn run(opts: SshOptions, prompter: Arc<Prompter>, status: SharedStatus, fe
             .channel_open_direct_tcpip(host.clone(), port as u32, "127.0.0.1", 0)
             .await
             .map_err(|e| anyhow!("The SSH gateway could not reach {host}:{port}: {e}"))?;
-        handshake(channel.into_stream(), &host, port, &opts, &prompter, x11.clone()).await?
+        handshake(channel.into_stream(), Hop::Destination, &host, port, &opts, &prompter, x11.clone()).await?
     } else {
         prompter.print(&format!("\x1b[2mConnecting to {host}:{port} ...\x1b[0m\r\n"));
         let tcp = tcp_connect(&host, port, opts.connect_timeout_secs).await?;
-        handshake(tcp, &host, port, &opts, &prompter, x11.clone()).await?
+        handshake(tcp, Hop::Destination, &host, port, &opts, &prompter, x11.clone()).await?
     };
     let via_gateway = _gateway_guard.is_some();
 

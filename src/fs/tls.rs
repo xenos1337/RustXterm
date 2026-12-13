@@ -1,6 +1,8 @@
-//! TLS for FTPS and S3: rustls with the ring provider, certificates checked by
-//! Windows (rustls-platform-verifier). Certificates the system does not trust can
+//! TLS for FTPS, S3 and updates: rustls with the ring provider, certificates checked by
+//! the platform verifier. Certificates the system does not trust can
 //! be accepted by the user; accepted SHA-256 fingerprints are remembered per host.
+
+mod hybrid;
 
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -92,25 +94,32 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
-pub fn provider() -> Arc<CryptoProvider> {
-    // The aws-lc provider (post-quantum key exchange) needs NASM to build; ring is
-    // fine for FTPS and S3.
+pub fn provider(required: bool) -> Arc<CryptoProvider> {
+    // rustls deprecates ring's defaults because they lack hybrid exchange.
     #[allow(deprecated)]
-    Arc::new(rustls::crypto::ring::default_provider())
+    let mut provider = rustls::crypto::ring::default_provider();
+    if required {
+        use rustls::crypto::ring::cipher_suite::{TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256};
+        provider.kx_groups.clear();
+        provider.cipher_suites = vec![TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256];
+    }
+    provider.kx_groups.insert(0, &hybrid::Hybrid);
+    Arc::new(provider)
 }
 
 /// A client configuration for `host:port` and its verifier (to inspect rejections
 /// and accept certificates). Fingerprints saved for this host are trusted.
-pub fn client_config(host: &str, port: u16) -> anyhow::Result<(Arc<ClientConfig>, Arc<Verifier>)> {
-    let provider = provider();
+pub fn client_config(host: &str, port: u16, required: bool) -> anyhow::Result<(Arc<ClientConfig>, Arc<Verifier>)> {
+    let provider = provider(required);
     let inner = rustls_platform_verifier::Verifier::new(provider.clone())?;
     let verifier = Arc::new(Verifier {
         inner: Arc::new(inner),
         accepted: Mutex::new(saved_fingerprints(host, port)),
         last_rejection: Mutex::new(None),
     });
+    let versions = if required { &[&rustls::version::TLS13][..] } else { rustls::DEFAULT_VERSIONS };
     let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(versions)?
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
@@ -159,7 +168,7 @@ mod tests {
 
     #[test]
     fn builds_config() {
-        let (config, verifier) = client_config("example.com", 443).unwrap();
+        let (config, verifier) = client_config("example.com", 443, false).unwrap();
         assert!(!config.crypto_provider().cipher_suites.is_empty());
         assert!(verifier.last_rejection.lock().is_none());
     }

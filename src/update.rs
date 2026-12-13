@@ -41,7 +41,17 @@ pub enum Outcome {
 }
 
 /// Filled in by a background check; the UI takes it when it is ready.
-pub type Pending = Arc<Mutex<Option<Outcome>>>;
+pub struct Pending {
+    pub result: Arc<Mutex<Option<Outcome>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // A superseded check must not keep following redirects.
+        self.task.abort();
+    }
+}
 
 /// The page of release `version`.
 pub fn release_url(version: &str) -> String {
@@ -70,28 +80,42 @@ fn version_from_url(url: &str) -> Option<String> {
 
 /// HTTPS client for github.com and its download hosts. No overall timeout (a
 /// download can take a while), but a connection that goes quiet fails.
-fn client() -> anyhow::Result<reqwest::Client> {
-    let (tls, _) = crate::fs::tls::client_config("github.com", 443)?;
-    Ok(reqwest::Client::builder()
-        .tls_backend_preconfigured((*tls).clone())
+fn client(require_hybrid_tls: bool) -> anyhow::Result<reqwest::Client> {
+    Ok(https_client("github.com", 443, require_hybrid_tls)?.0)
+}
+
+fn https_client(
+    host: &str,
+    port: u16,
+    require_hybrid_tls: bool,
+) -> anyhow::Result<(reqwest::Client, Arc<crate::fs::tls::Verifier>)> {
+    let (tls, verifier) = crate::fs::tls::client_config(host, port, require_hybrid_tls)?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .user_agent(concat!("RustXterm/", env!("CARGO_PKG_VERSION")))
-        .build()?)
+        .build()?;
+    Ok((client, verifier))
 }
 
-async fn latest() -> anyhow::Result<String> {
-    let response = client()?.get(format!("{REPOSITORY}/releases/latest")).send().await?;
+async fn latest(require_hybrid_tls: bool) -> anyhow::Result<String> {
+    let response = client(require_hybrid_tls)?.get(format!("{REPOSITORY}/releases/latest")).send().await?;
     let url = response.url().to_string();
     version_from_url(&url).ok_or_else(|| anyhow::anyhow!("no release found ({})", response.status()))
 }
 
 /// Start a check in the background; `ctx` is repainted when the result is in.
-pub fn spawn(ctx: egui::Context) -> Pending {
-    let pending: Pending = Arc::new(Mutex::new(None));
-    let slot = pending.clone();
-    crate::util::runtime().spawn(async move {
-        let outcome = match tokio::time::timeout(Duration::from_secs(30), latest()).await {
+pub fn spawn(ctx: egui::Context, require_hybrid_tls: bool) -> Pending {
+    spawn_check(ctx, latest(require_hybrid_tls))
+}
+
+fn spawn_check(ctx: egui::Context, query: impl Future<Output = anyhow::Result<String>> + Send + 'static) -> Pending {
+    let result = Arc::new(Mutex::new(None));
+    let slot = result.clone();
+    let task = crate::util::runtime().spawn(async move {
+        let outcome = match tokio::time::timeout(Duration::from_secs(30), query).await {
             Ok(Ok(version)) => Outcome::Latest(version),
             Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
             Err(_) => Outcome::Failed("GitHub did not answer".to_owned()),
@@ -99,7 +123,7 @@ pub fn spawn(ctx: egui::Context) -> Pending {
         *slot.lock() = Some(outcome);
         ctx.request_repaint();
     });
-    pending
+    Pending { result, task }
 }
 
 // ------------------------------------------------------------------ installing
@@ -255,7 +279,7 @@ fn download_path(dir: &Path, method: &Method, version: &str) -> PathBuf {
 }
 
 /// Download, check and (where that needs no restart) put in place `version`.
-pub fn start(ctx: egui::Context, version: String, method: Method) -> Job {
+pub fn start(ctx: egui::Context, version: String, method: Method, require_hybrid_tls: bool) -> Job {
     let stage = Arc::new(Mutex::new(Stage::Downloading { received: 0, total: None }));
     let file = download_path(&download_dir(), &method, &version);
     let job = Job {
@@ -267,7 +291,7 @@ pub fn start(ctx: egui::Context, version: String, method: Method) -> Job {
     };
     crate::util::runtime().spawn(async move {
         let base = format!("{REPOSITORY}/releases/download/v{version}");
-        let result = match client() {
+        let result = match client(require_hybrid_tls) {
             Ok(client) => download_and_prepare(&client, &base, method, file, &stage, &ctx).await,
             Err(e) => Err(e),
         };
@@ -718,7 +742,7 @@ mod tests {
     #[test]
     #[ignore]
     fn update_live_check_finds_the_latest_release() {
-        let version = crate::util::runtime().block_on(latest()).unwrap();
+        let version = crate::util::runtime().block_on(latest(false)).unwrap();
         println!("latest release: {version}");
         assert!(parse(&version).is_some());
     }

@@ -292,6 +292,15 @@ pub enum PasswordPolicy {
     Never,
 }
 
+/// Protection on new SSH transports, including each jump host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SshProtection {
+    #[default]
+    PreferHybrid,
+    RequireHybrid,
+    RequireComposite,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum HostKeyPolicy {
     /// Trust new hosts automatically, warn and ask when a known key changes.
@@ -467,6 +476,8 @@ pub struct Settings {
     pub ssh_use_agent: bool,
     pub ssh_try_default_keys: bool,
     pub host_key_policy: HostKeyPolicy,
+    pub ssh_protection: SshProtection,
+    pub require_hybrid_tls: bool,
     pub password_policy: PasswordPolicy,
     pub x11_display: String,
     pub sftp_show_hidden: bool,
@@ -487,7 +498,7 @@ pub struct Settings {
 }
 
 /// Current settings format version (see [Settings::migrate]).
-pub const SETTINGS_VERSION: u32 = 4;
+pub const SETTINGS_VERSION: u32 = 6;
 
 pub const DEFAULT_UI_THEME: &str = "RustXterm Dark";
 pub const DEFAULT_ICON_PACK: &str = "outline";
@@ -558,6 +569,8 @@ impl Default for Settings {
             ssh_use_agent: true,
             ssh_try_default_keys: true,
             host_key_policy: HostKeyPolicy::AcceptNew,
+            ssh_protection: SshProtection::default(),
+            require_hybrid_tls: false,
             password_policy: PasswordPolicy::Ask,
             // Empty on macOS and Linux: use $DISPLAY (see [Settings::effective_x11_display]).
             x11_display: if cfg!(windows) { "127.0.0.1:0.0".into() } else { String::new() },
@@ -628,6 +641,14 @@ impl Settings {
         if self.version < 4 {
             // v4: ask before accepting the first clipboard write in each session.
             self.remote_clipboard = RemoteClipboard::Ask;
+        }
+        if self.version < 5 {
+            // v5: keep existing sessions usable with classical-only servers.
+            self.ssh_protection = SshProtection::PreferHybrid;
+        }
+        if self.version < 6 {
+            // v6: offer hybrid TLS without stranding older servers.
+            self.require_hybrid_tls = false;
         }
         self.version = SETTINGS_VERSION;
     }

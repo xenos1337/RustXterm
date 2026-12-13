@@ -237,7 +237,11 @@ impl RustXtermApp {
                 SettingsOutcome::Apply { original, edited } => {
                     let new = Settings::merge_changes(&self.settings, &original, &edited);
                     let font_changed = new.font_name != self.settings.font_name;
+                    let tls_changed = new.require_hybrid_tls != self.settings.require_hybrid_tls;
                     self.settings = new;
+                    if tls_changed {
+                        self.poll_update_check(ctx);
+                    }
                     if font_changed {
                         fonts::install_fonts(ctx, &self.settings.font_name);
                         self.font_generation += 1;
