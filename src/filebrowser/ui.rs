@@ -19,6 +19,7 @@ use crate::theme;
 use crate::util::format_size;
 
 const ROW_H: f32 = theme::ROW_H;
+const TRANSFER_H: f32 = ROW_H + 4.0;
 const ROW_ICON: f32 = theme::ICON_SMALL;
 const TOOL_ICON: f32 = theme::ICON_TOOLBAR;
 const TOOL_BTN: f32 = theme::ICON_BUTTON_H;
@@ -215,6 +216,8 @@ impl FileBrowser {
         };
         let show_hidden = self.effective_hidden(show_hidden);
 
+        // Leave the listing usable even in a short pane or with a long queue.
+        let queue_height = (ui.available_height() * 0.3).min(5.0 * TRANSFER_H);
         egui::Panel::bottom("fb-bottom")
             .resizable(false)
             .show_separator_line(false)
@@ -223,7 +226,15 @@ impl FileBrowser {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 hairline(ui);
                 ui.add_space(3.0);
-                self.transfers_ui(ui);
+                if !self.transfers.is_empty() {
+                    // The panel starts at its previous height. Let the scroll area
+                    // grow to the cap immediately and shrink to fit shorter queues.
+                    egui::ScrollArea::vertical()
+                        .id_salt("fb-queue")
+                        .min_scrolled_height(queue_height)
+                        .max_height(queue_height)
+                        .show(ui, |ui| self.transfers_ui(ui));
+                }
                 if compact {
                     self.footer_ui(ui);
                 } else {
@@ -446,11 +457,15 @@ impl FileBrowser {
                 gone_idx.push(i);
                 continue;
             }
-            let full_h = if running { ROW_H + 4.0 } else { ROW_H };
+            let full_h = if running { TRANSFER_H } else { ROW_H };
             let width = ui.available_width();
             let (slot, _) = ui.allocate_exact_size(vec2(width, full_h * (1.0 - gone)), Sense::hover());
+            if !ui.is_rect_visible(slot) {
+                continue;
+            }
             let mut row = ui.new_child(
                 UiBuilder::new()
+                    .id_salt(t.id)
                     .max_rect(Rect::from_min_size(slot.min, vec2(width, full_h)))
                     .layout(Layout::left_to_right(Align::Center)),
             );
@@ -640,6 +655,9 @@ impl FileBrowser {
         let mut take_focus = false;
         let modifiers = ui.input(|i| i.modifiers);
         let show_parent = self.cwd != "/";
+        let offset = usize::from(show_parent);
+        let list = ui.interact(drop_rect, table_id, Sense::focusable_noninteractive());
+        let scroll_to = self.shortcuts(ui, &list, &visible, &mut navigate_to, &mut open_file);
         let sort = self.sort;
         let mut header_line = Rect::NOTHING;
 
@@ -662,9 +680,13 @@ impl FileBrowser {
             .resizable(!compact)
             .sense(Sense::click_and_drag())
             .auto_shrink([false, true])
+            .min_scrolled_height(0.0)
             .max_scroll_height(f32::INFINITY)
             .cell_margin(Margin::symmetric(PAD_X as i8, 0))
             .cell_layout(Layout::left_to_right(Align::Center));
+        if let Some(index) = scroll_to {
+            table = table.scroll_to_row(index + offset, None);
+        }
         for c in &cols {
             table = table.column(c.column(!compact));
         }
@@ -715,7 +737,6 @@ impl FileBrowser {
                         p.rect_filled(rect.shrink2(vec2(2.0, 0.0)), ROW_RADIUS, fill);
                     }
                 };
-                let offset = usize::from(show_parent);
                 body.rows(ROW_H, visible.len() + offset, |mut row| {
                     row.set_hovered(false);
                     let idx = row.index();
@@ -949,14 +970,8 @@ impl FileBrowser {
             take_focus = true;
         }
         if take_focus {
-            // Keys now go to the file list, not to a terminal.
-            ctx.memory_mut(|m| {
-                if let Some(f) = m.focused() {
-                    m.surrender_focus(f);
-                }
-            });
+            list.request_focus();
         }
-        self.shortcuts(ui, drop_rect, &visible, &mut navigate_to, &mut open_file, ctx);
 
         if let Some(key) = new_sort {
             self.sort = if self.sort.0 == key { (key, !self.sort.1) } else { (key, true) };
@@ -985,24 +1000,54 @@ impl FileBrowser {
         }
     }
 
-    /// Keyboard shortcuts while the pointer is over the list and no widget has focus.
+    /// Step past the selected range in display order. With no visible selection,
+    /// Down starts at the first entry and Up starts at the last.
+    fn step_selection(&mut self, visible: &[Entry], down: bool) -> Option<usize> {
+        let last = visible.len().checked_sub(1)?;
+        let selected = |e: &Entry| self.selected.contains(&e.name);
+        let index = if down {
+            visible.iter().rposition(selected).map_or(0, |i| (i + 1).min(last))
+        } else {
+            visible.iter().position(selected).map_or(last, |i| i.saturating_sub(1))
+        };
+        let name = &visible[index].name;
+        self.selected.clear();
+        self.selected.insert(name.clone());
+        self.anchor = Some(name.clone());
+        Some(index)
+    }
+
+    /// Handle keys before building the table so it can scroll to the new selection.
     fn shortcuts(
         &mut self,
         ui: &Ui,
-        area: Rect,
+        list: &egui::Response,
         visible: &[Entry],
         navigate_to: &mut Option<String>,
         open_file: &mut Option<String>,
-        ctx: &egui::Context,
-    ) {
-        if self.dialog.is_some() || ctx.memory(|m| m.focused().is_some()) {
-            return;
+    ) -> Option<usize> {
+        let ctx = ui.ctx();
+        if self.dialog.is_some() || egui::Popup::is_any_open(ctx) || !ui.is_enabled()
+            || !ui.memory(|m| m.allows_interaction(ui.layer_id()))
+        {
+            return None;
         }
-        let over = ui.input(|i| i.pointer.latest_pos().is_some_and(|p| area.contains(p)));
-        if !over {
-            return;
+        if !list.has_focus() && (ctx.memory(|m| m.focused().is_some()) || !ui.rect_contains_pointer(list.rect)) {
+            return None;
         }
+        let mut scroll_to = None;
         let (enter, space, back, delete, f2, f5, all) = ui.input_mut(|i| {
+            // Preserve the order of repeated keys and leave modified arrows alone.
+            i.events.retain(|event| {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = event
+                    && matches!(key, Key::ArrowUp | Key::ArrowDown)
+                    && !modifiers.any()
+                {
+                    scroll_to = self.step_selection(visible, *key == Key::ArrowDown);
+                    return false;
+                }
+                true
+            });
             (
                 i.consume_key(Modifiers::NONE, Key::Enter),
                 i.consume_key(Modifiers::NONE, Key::Space),
@@ -1013,6 +1058,11 @@ impl FileBrowser {
                 i.consume_key(Modifiers::COMMAND, Key::A),
             )
         });
+        if scroll_to.is_some() {
+            list.request_focus();
+            // egui also schedules directional focus movement before widgets see input.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         if back && self.cwd != "/" {
             *navigate_to = Some(fs::parent(&self.cwd));
         }
@@ -1038,6 +1088,7 @@ impl FileBrowser {
                 *open_file = Some(e.name.clone());
             }
         }
+        scroll_to
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -1139,6 +1190,8 @@ fn is_hidden(e: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialogs::test_util::key;
+    use egui::Event;
 
     #[test]
     fn sizes_in_kb() {
@@ -1152,9 +1205,12 @@ mod tests {
 
     fn browser() -> (egui::Context, FileBrowser) {
         let ctx = egui::Context::default();
-        let mut b = FileBrowser::default();
-        b.sync_session(Some(Arc::new(crate::fs::local::LocalFs)), "/", 1, &ctx);
-        b.loading = false;
+        // Avoid a background directory listing replacing the synthetic entries.
+        let mut b = FileBrowser {
+            fs: Some(Arc::new(crate::fs::local::LocalFs)),
+            cwd: "/".into(),
+            ..Default::default()
+        };
         b.entries = vec![
             Entry {
                 name: "dir".into(),
@@ -1169,6 +1225,108 @@ mod tests {
             },
         ];
         (ctx, b)
+    }
+
+    /// Return the visible portions of painted labels in a small browser pane.
+    fn render(ctx: &egui::Context, b: &mut FileBrowser, compact: bool, events: Vec<Event>) -> Vec<(String, Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 360.0))),
+            events,
+            ..Default::default()
+        };
+        let out = ctx.run_ui(input, |ui| b.ui(ui, false, compact));
+        let labels = out.shapes.iter()
+            .filter_map(|s| {
+                let egui::Shape::Text(t) = &s.shape else { return None };
+                let rect = t.galley.rect.translate(t.pos.to_vec2()).intersect(s.clip_rect);
+                rect.is_positive().then(|| (t.galley.text().to_owned(), rect))
+            })
+            .collect();
+        out.drop_without_applying_deltas();
+        labels
+    }
+
+    fn click(pos: egui::Pos2) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn transfer_queue_scrolls_without_covering_the_listing() {
+        for compact in [false, true] {
+            let (ctx, mut b) = browser();
+            for n in 0..80 {
+                b.new_transfer(format!("parcel-{n}"), false, 512);
+            }
+            for _ in 0..15 {
+                render(&ctx, &mut b, compact, vec![]);
+            }
+            let labels = render(&ctx, &mut b, compact, vec![]);
+            let first = labels.iter().find(|(s, _)| s == "parcel-0").unwrap().1;
+            assert!(first.top() > 180.0);
+            assert!(labels.iter().any(|(s, r)| s == "dir" && r.bottom() < first.top()));
+            assert!(!labels.iter().any(|(s, _)| s == "parcel-79"));
+
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -3000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            };
+            render(&ctx, &mut b, compact, vec![Event::PointerMoved(first.center()), wheel]);
+            for _ in 0..30 {
+                render(&ctx, &mut b, compact, vec![]);
+            }
+            let labels = render(&ctx, &mut b, compact, vec![]);
+            assert!(labels.iter().any(|(s, _)| s == "parcel-79"));
+            assert!(labels.iter().any(|(s, _)| s == "dir"));
+            assert_eq!(b.active_transfers(), 80);
+        }
+    }
+
+    #[test]
+    fn arrows_follow_visible_rows_and_scroll_after_a_click() {
+        let (ctx, mut b) = browser();
+        b.cwd = "/sample".into();
+        b.filter = "note".into();
+        b.entries.extend((0..40).rev().map(|n| Entry { name: format!("note-{n}"), ..Default::default() }));
+        b.entries.insert(3, Entry { name: ".note".into(), ..Default::default() });
+        b.entries.insert(4, Entry { name: "skip".into(), ..Default::default() });
+        for _ in 0..15 {
+            render(&ctx, &mut b, false, vec![]);
+        }
+        let labels = render(&ctx, &mut b, false, vec![]);
+        let pos = labels.iter().find(|(s, _)| s == "note-39").unwrap().1.center();
+        render(&ctx, &mut b, false, click(pos));
+        assert!(b.selected.contains("note-39"));
+        render(&ctx, &mut b, false, vec![Event::PointerGone, key(Key::ArrowDown)]);
+        assert_eq!(b.selected_names(), ["note-38"]);
+        assert_eq!(b.anchor.as_deref(), Some("note-38"));
+        render(&ctx, &mut b, false, vec![key(Key::ArrowUp), key(Key::ArrowUp)]);
+        assert_eq!(b.selected_names(), ["note-39"]);
+        render(&ctx, &mut b, false, vec![key(Key::ArrowDown); 45]);
+        assert_eq!(b.selected_names(), ["note-0"]);
+        for _ in 0..30 {
+            render(&ctx, &mut b, false, vec![]);
+        }
+        let labels = render(&ctx, &mut b, false, vec![]);
+        assert!(labels.iter().any(|(s, _)| s == "note-0"));
+    }
+
+    #[test]
+    fn hovering_the_listing_does_not_take_arrows_from_the_filter() {
+        let (ctx, mut b) = browser();
+        b.filter = "di".into();
+        for _ in 0..15 {
+            render(&ctx, &mut b, false, vec![]);
+        }
+        let labels = render(&ctx, &mut b, false, vec![]);
+        let center = |name| labels.iter().find(|(s, _)| s == name).unwrap().1.center();
+        render(&ctx, &mut b, false, click(center("di")));
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        render(&ctx, &mut b, false, vec![Event::PointerMoved(center("dir")), key(Key::ArrowDown)]);
+        assert!(b.selected.is_empty());
     }
 
     /// Run one frame; returns whether egui asked for an immediate repaint.
