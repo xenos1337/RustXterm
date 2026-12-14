@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use suppaftp::tokio::{AsyncRustlsConnector, AsyncRustlsFtpStream};
 use suppaftp::types::FileType;
 use suppaftp::{FtpError, Mode, Status};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::listing;
@@ -366,6 +367,30 @@ fn not_found_if_550(path: &str, e: anyhow::Error) -> anyhow::Error {
     }
 }
 
+const DOWNLOAD_BLOCK: usize = 256 * 1024;
+
+// Short TCP reads and individual TLS records would each schedule a blocking
+// file write. Fill one block directly, writing sooner on slow connections
+// so the progress display keeps moving.
+async fn download(src: &mut (impl AsyncRead + Unpin), dst: DynWrite<'_>, progress: &Progress) -> anyhow::Result<()> {
+    let mut buf = Vec::with_capacity(DOWNLOAD_BLOCK);
+    let mut last_write = Instant::now();
+    loop {
+        progress.check()?;
+        let n = src.read_buf(&mut buf).await?;
+        if n == 0 || buf.len() >= DOWNLOAD_BLOCK || last_write.elapsed() >= Duration::from_millis(100) {
+            progress.check()?;
+            dst.write_all(&buf).await?;
+            progress.add(buf.len() as u64);
+            if n == 0 {
+                return Ok(());
+            }
+            buf.clear();
+            last_write = Instant::now();
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl RemoteFs for FtpFs {
     fn protocol(&self) -> &'static str {
@@ -437,7 +462,9 @@ impl RemoteFs for FtpFs {
     }
 
     async fn read(&self, path: &str, dst: DynWrite<'_>, progress: &Progress) -> anyhow::Result<()> {
+        progress.check()?;
         let mut c = self.lease().await?;
+        progress.check()?;
         let r = c.ftp().retr_as_stream(path).await;
         let mut stream = match r {
             Ok(s) => s,
@@ -446,8 +473,8 @@ impl RemoteFs for FtpFs {
             }
             Err(e) => return Err(c.check::<()>(Err(e)).unwrap_err()),
         };
-        match super::copy(&mut stream, dst, progress).await {
-            Ok(_) => {
+        match download(&mut stream, dst, progress).await {
+            Ok(()) => {
                 let r = stream.finish().await;
                 c.check(r)
             }
@@ -510,5 +537,46 @@ impl RemoteFs for FtpFs {
         let mut c = self.lease().await?;
         let r = c.ftp().rename(from, to).await;
         c.check(r)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn download_batches_short_reads_and_writes_the_tail() {
+        let progress = Progress::default();
+        let mut out = Vec::new();
+        let (mut tx, mut rx) = tokio::io::duplex(DOWNLOAD_BLOCK);
+        let mut transfer = Box::pin(download(&mut rx, &mut out, &progress));
+        tx.write_all(&vec![1; DOWNLOAD_BLOCK - 1]).await.unwrap();
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
+
+        tx.write_all(&[2, 3]).await.unwrap();
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        assert_eq!(progress.done.load(Ordering::Relaxed), DOWNLOAD_BLOCK as u64);
+
+        drop(tx);
+        transfer.await.unwrap();
+        assert_eq!(progress.done.load(Ordering::Relaxed), DOWNLOAD_BLOCK as u64 + 1);
+        assert_eq!(&out[DOWNLOAD_BLOCK - 1..], &[2, 3]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_download_discards_pending_bytes() {
+        let progress = Progress::default();
+        let mut out = Vec::new();
+        let (mut tx, mut rx) = tokio::io::duplex(16);
+        let mut transfer = Box::pin(download(&mut rx, &mut out, &progress));
+        tx.write_all(b"partial").await.unwrap();
+        assert!(futures_util::poll!(&mut transfer).is_pending());
+        progress.cancel.store(true, Ordering::Relaxed);
+        drop(tx);
+        assert!(transfer.await.is_err());
+        assert!(out.is_empty());
+        assert_eq!(progress.done.load(Ordering::Relaxed), 0);
     }
 }

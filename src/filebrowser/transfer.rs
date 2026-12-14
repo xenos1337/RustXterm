@@ -111,14 +111,15 @@ where
 // The destination's case folding and normalization rules may differ from
 // ours. Keep the old write order for possible aliases, including sanitized
 // names, device names, short names and non-UTF-8 paths converted lossily.
-pub(super) fn independent(mut paths: impl Iterator<Item = impl AsRef<str>>) -> bool {
+pub(super) fn independent(mut paths: impl Iterator<Item = impl AsRef<str>>, punctuation: &[u8]) -> bool {
     let mut seen = HashSet::new();
     paths.all(|path| {
         let path = path.as_ref();
         path.trim_start_matches('/').split('/').all(|name| {
             !name.is_empty()
-                && !name.ends_with('.')
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && !name.starts_with(' ')
+                && !name.ends_with(['.', ' '])
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
                 && !is_reserved_device_name(name)
         }) && seen.insert(path.to_ascii_lowercase())
     })

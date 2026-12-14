@@ -10,13 +10,18 @@ use super::transfer::{
 };
 use super::{Progress, RemoteFs, Transfer, fs};
 
+// Interior spaces and brackets survive local name conversion. Keep the
+// stricter set for remote mutations, where server name handling can vary.
+const LOCAL_PUNCTUATION: &[u8] = b"._- ()[]";
+const REMOTE_PUNCTUATION: &[u8] = b"._-";
+
 // The selected root is common to all operations. Retain every component
 // below it for alias checks, rejecting malformed or repeated separators.
-fn independent_descendants<'a>(root: &str, paths: impl Iterator<Item = &'a String>) -> bool {
+fn independent_descendants<'a>(root: &str, paths: impl Iterator<Item = &'a String>, punctuation: &[u8]) -> bool {
     let prefix = fs::join(root, "");
     independent(paths.map(|path| {
         path.strip_prefix(&prefix).filter(|name| !name.starts_with('/')).unwrap_or("")
-    }))
+    }), punctuation)
 }
 
 pub(super) async fn download(fs: &dyn RemoteFs, remote: &str, dest: &Path, t: &Transfer) -> anyhow::Result<usize> {
@@ -42,7 +47,7 @@ pub(super) async fn download(fs: &dyn RemoteFs, remote: &str, dest: &Path, t: &T
         tokio::fs::create_dir_all(local_path_for(dest, base, d)?).await?;
     }
     let destinations = files.iter().filter(|f| !f.dir_link).map(|f| &f.path);
-    let parallel = fresh && independent_descendants(remote, dirs.iter().skip(1).chain(destinations));
+    let parallel = fresh && independent_descendants(remote, dirs.iter().skip(1).chain(destinations), LOCAL_PUNCTUATION);
     let files = &files;
     let jobs = |i: usize| async move {
         let f = &files[i];
@@ -78,7 +83,7 @@ pub(super) async fn upload(fs: &dyn RemoteFs, path: &Path, remote: &str, t: &Tra
     // Only names below a freshly created root can be independent. Build
     // complete remote paths only as their operations start.
     let destinations = children.iter().chain(files.iter().map(|(f, _)| f));
-    let mut parallel = fresh && independent(destinations.map(|p| upload_name(root, p)));
+    let mut parallel = fresh && independent(destinations.map(|p| upload_name(root, p)), REMOTE_PUNCTUATION);
     let target = |p: &Path| fs::join(&prefix, &upload_name(root, p));
 
     for batch in children.chunks(WIDTH) {
@@ -179,7 +184,7 @@ pub(super) async fn remove(fs: &dyn RemoteFs, path: &str) -> anyhow::Result<()> 
     for child in descendants.clone() {
         fs.check_remove(child)?;
     }
-    let parallel = independent_descendants(path, descendants);
+    let parallel = independent_descendants(path, descendants, REMOTE_PUNCTUATION);
     let width = if parallel { WIDTH } else { 1 };
     // Directory links are leaves too. Never remove a parent before its
     // children have all been successfully removed.
@@ -190,4 +195,21 @@ pub(super) async fn remove(fs: &dyn RemoteFs, path: &str) -> anyhow::Result<()> 
         run(level.len(), width, |i| mutate(&stopped, fs.remove_dir(&level[i]))).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parallel_downloads_allow_common_names_but_reject_possible_aliases() {
+        let files = ["/root/My photos/Trip (1).jpg", "/root/My photos/Trip [2].jpg"].map(String::from);
+        assert!(independent_descendants("/root", files.iter(), LOCAL_PUNCTUATION));
+        assert!(!independent_descendants("/root", files.iter(), REMOTE_PUNCTUATION));
+        for name in ["trip (1).JPG", "file ", "file.", "CON .txt", "FILE~1", "a:b", "a\\b", "é"] {
+            let other = format!("/root/My photos/{name}");
+            let paths = files.iter().chain([&other]);
+            assert!(!independent_descendants("/root", paths, LOCAL_PUNCTUATION), "{name}");
+        }
+    }
 }
