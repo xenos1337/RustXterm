@@ -453,7 +453,8 @@ impl S3Fs {
         rb = rb.header("authorization", auth);
         match &req.payload {
             Payload::Empty => rb,
-            Payload::Bytes(b) => rb.body(b.clone()),
+            // Some S3 servers require Content-Length even for zero-byte folder markers.
+            Payload::Bytes(b) => rb.header("content-length", b.len()).body(b.clone()),
             Payload::Upload(b, progress, sent) => {
                 let sent = sent.clone();
                 let data = b.clone();
@@ -1028,22 +1029,31 @@ mod tests {
         assert!(dns_compatible("my-bucket") && !dns_compatible("my.bucket") && !dns_compatible("Upper"));
     }
 
+    fn test_fs(path_style: bool) -> S3Fs {
+        S3Fs::new(S3Config {
+            endpoint: "https://s3.eu-central-1.amazonaws.com".into(),
+            region: "eu-central-1".into(),
+            access_key: "AK".into(),
+            secret_key: "SK".into(),
+            bucket: String::new(),
+            path_style,
+            require_hybrid_tls: false,
+            aws: true,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn folder_marker_put_has_explicit_zero_length() {
+        let fs = test_fs(true);
+        let marker = Req::new(Method::PUT, Some("bkt"), "folder/").body(Payload::Bytes(Bytes::new()));
+        let request = fs.build(&marker, &fs.cfg.region).build().unwrap();
+        assert_eq!(request.headers()["content-length"], "0");
+    }
+
     #[test]
     fn request_location() {
-        let fs = |path_style| {
-            S3Fs::new(S3Config {
-                endpoint: "https://s3.eu-central-1.amazonaws.com".into(),
-                region: "eu-central-1".into(),
-                access_key: "AK".into(),
-                secret_key: "SK".into(),
-                bucket: String::new(),
-                path_style,
-                require_hybrid_tls: false,
-                aws: true,
-            })
-            .unwrap()
-        };
-        let virt = fs(false);
+        let virt = test_fs(false);
         assert_eq!(
             virt.locate(Some("bkt"), "a b/c.txt", "eu-central-1"),
             ("bkt.s3.eu-central-1.amazonaws.com".into(), "/a%20b/c.txt".into())
@@ -1053,7 +1063,7 @@ mod tests {
             ("bkt.s3.us-west-2.amazonaws.com".into(), "/k".into())
         );
         assert_eq!(virt.locate(None, "", "eu-central-1"), ("s3.eu-central-1.amazonaws.com".into(), "/".into()));
-        let path = fs(true);
+        let path = test_fs(true);
         assert_eq!(
             path.locate(Some("bkt"), "x", "eu-central-1"),
             ("s3.eu-central-1.amazonaws.com".into(), "/bkt/x".into())
